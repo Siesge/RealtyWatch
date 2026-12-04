@@ -1,13 +1,16 @@
 """Распознавание статуса объявления по его странице (синтетические страницы с теми же признаками, что у сайтов)."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import threading
+from types import SimpleNamespace
 import unittest
 
-from app import settings
+from app import runlog, settings
 from app.net import Blocked
 from app.scrapers.avito import Avito
 from app.scrapers.cian import Cian
 from app.scrapers.yandex import Yandex
-from tests.support import isolate
+from tests.support import fast_timing, isolate
 
 ROW = {"source_id": "8283902753", "url": "https://www.avito.ru/yalta/kvartiry/1-k._kvartira_38_m_15_et._8283902753"}
 
@@ -79,6 +82,46 @@ class AvitoVerify(unittest.TestCase):
             self.check(stub, ROW["url"], 200)
         self.assertEqual(len(snaps), 1)
 
+    def test_http_200_closed_stub_with_nbsp_and_negative_cases(self):
+        """Реальная заглушка удалённого объявления Авито (HTTP 200, тот же URL, <title>Ошибка 404</title> и \\xa0 в <h1>)."""
+        closed_200 = (
+            '<!DOCTYPE html><html lang="ru"><head><title>Ошибка 404. Страница не найдена</title></head>'
+            '<body><div data-marker="header/login-button">Вход</div>'
+            '<h1>Объявление\xa0не\xa0посмотреть</h1><p>Объявление закрыто.</p>'
+            '<div data-marker="portals-container"></div></body></html>'
+        )
+        self.assertTrue(self.a.is_ready(closed_200, ROW["url"]))
+
+        # После 3 нераспознанных страниц подряд заглушка 200-404 не вызывает Blocked, а сбрасывает счётчик и возвращает removed
+        unknown_stub = "<html><body><div>Пустая оболочка</div></body></html>"
+        for _ in range(3):
+            self.assertIsNone(self.check(unknown_stub, ROW["url"], 200))
+        self.assertEqual(self.a._verify_unknown, 3)
+
+        for _ in range(6):
+            state, reason, price = self.a._fetch_once and (None, None, None)
+            self.a._fetch_once = lambda h, b: (closed_200, ROW["url"], 200)
+            state, reason, price = self.a.verify(ROW)
+            self.assertEqual(state, "removed")
+            self.assertIn("404", reason)
+            self.assertIsNone(price)
+            self.assertEqual(self.a._verify_unknown, 0)
+
+        # Редирект без sid в URL на ту же заглушку 404 также распознаётся как removed
+        self.assertEqual(self.check(closed_200, "https://www.avito.ru/yalta/kvartiry", 200), "removed")
+
+        # Вариант с формулировкой «Объявление удалено» / «Нет такого объявления»
+        deleted_200 = '<html><head><title>Страница не найдена</title></head><body><h1>Нет\xa0такого\xa0объявления</h1></body></html>'
+        self.assertEqual(self.check(deleted_200, ROW["url"], 200), "removed")
+
+        # Негативные кейсы: 404 без признака закрытого объявления, текст без 404 в <title>, страница блокировки -> None
+        only_404 = "<html><head><title>Ошибка 404. Страница не найдена</title></head><body><h1>Страница не найдена</h1></body></html>"
+        only_phrase = "<html><head><title>Авито — объявления</title></head><body><p>Объявление закрыто.</p></body></html>"
+        blocked_404 = '<html><head><title>Доступ ограничен — Ошибка 404</title></head><body><div id="firewall-container">Объявление закрыто</div></body></html>'
+        self.assertIsNone(self.check(only_404, ROW["url"], 200))
+        self.assertIsNone(self.check(only_phrase, ROW["url"], 200))
+        self.assertIsNone(self.check(blocked_404, ROW["url"], 200))
+
 
 class CianVerify(unittest.TestCase):
     def setUp(self):
@@ -115,8 +158,70 @@ class CianVerify(unittest.TestCase):
         self.assertEqual(self.verify(error=IOError("HTTP 404 x"))[0], "removed")
         self.assertIsNone(self.verify(error=IOError("HTTP 503 x"))[0])
         self.assertIsNone(self.verify(error=IOError("timeout"))[0])
+        # В режиме http блокировка пробрасывается напрямую без запуска браузера
+        self.c.mode = "http"
+        self.c.get_browser = lambda: self.fail("в режиме http браузер открываться не должен")
         with self.assertRaises(Blocked):
             self.verify(error=Blocked("капча"))
+
+    def test_servicepipe_on_verify_falls_back_to_browser_without_poisoning_next_http_run(self):
+        """В режиме auto блокировка ServicePipe на прямом GET объявления переключает verify() на браузер,
+        проходит проверку карточки (включая raw_html / _cianConfig / 404) и не ломает HTTP API следующего прогона."""
+        self.assertEqual(self.c.mode, "auto")
+        self.assertFalse(self.c.use_browser)
+        offer_html = self.page("deactivated")
+        self.assertTrue(self.c.is_ready(offer_html, self.row["url"]))
+        self.assertTrue(self.c.is_ready("<html><body><h1>Страница не найдена</h1></body></html>", self.row["url"]))
+
+        # 1) HTTP кидает Blocked (ServicePipe <js-challenge-loader>) -> переход в браузер -> removed
+        fake_b = SimpleNamespace(
+            goto=lambda url: offer_html,
+            raw_html=lambda: None,
+            evaluate=lambda js: None,
+            last_status=200,
+        )
+        self.c.get_browser = lambda: fake_b
+        self.c.http.get = lambda url, **kw: (_ for _ in ()).throw(Blocked("HTTP 200 servicepipe"))
+        st, reason, price = self.c.verify(self.row)
+        self.assertEqual((st, price), ("removed", 9_450_000))
+        self.assertIn("снято с публикации", reason)
+        self.assertTrue(self.c.use_browser)
+        self.assertFalse(self.c._http_state_file().exists(), "verify() не должен помечать поисковый JSON API заблокированным на 12 ч")
+
+        # 2) В браузере DOM без inline JSON, но _cianConfig в памяти возвращает карточку published
+        cfg_offer = json.dumps({
+            "offer": {
+                "category": "flatSale", "status": "published", "cianId": 324868665, "isArchived": False,
+                "bargainTerms": {"price": 10_100_000, "priceType": "all", "currency": "rur"},
+            }
+        })
+        fake_b2 = SimpleNamespace(
+            goto=lambda url: "<html><body>hydrated dom</body></html>",
+            raw_html=lambda: None,
+            evaluate=lambda js: cfg_offer,
+            last_status=200,
+        )
+        self.c.get_browser = lambda: fake_b2
+        self.assertEqual(self.c.verify(self.row)[::2], ("active", 10_100_000))
+
+        # 3) В браузере карточка отдала HTTP 404 -> removed
+        fake_b404 = SimpleNamespace(goto=lambda url: "<html>404</html>", raw_html=lambda: None, evaluate=lambda js: None, last_status=404)
+        self.c.get_browser = lambda: fake_b404
+        self.assertEqual(self.c.verify(self.row)[0], "removed")
+
+        # 4) Если блокировка случилась уже в самом браузере — Blocked пробрасывается штатно
+        fake_b_blocked = SimpleNamespace(goto=lambda url: (_ for _ in ()).throw(Blocked("капча не пройдена")))
+        self.c.get_browser = lambda: fake_b_blocked
+        with self.assertRaises(Blocked):
+            self.c.verify(self.row)
+
+        # 5) Чекпоинт завершённого прогона (pass_finished=True, use_browser=True) не отключает быстрый HTTP API на новом проходе
+        c_next = scraper(Cian)
+        c_next.set_checkpoint({"pass_finished": True, "use_browser": True})
+        self.assertFalse(c_next.use_browser)
+        c_next._load = lambda page, repair=None: ([], 0)
+        list(c_next.listings())
+        self.assertFalse(c_next.use_browser)
 
 
 class YandexVerify(unittest.TestCase):
@@ -135,3 +240,70 @@ class YandexVerify(unittest.TestCase):
         self.assertEqual(self.verify({"active": False}), "removed")
         self.assertEqual(self.verify({"active": True, "obsolete": True}), "removed")
         self.assertIsNone(self.verify(None))
+
+
+class Quiet404InVerifyTests(unittest.TestCase):
+    """Штатные HTTP 404/410 в verify() не логируются как «ошибка сервера» и не создают снимки *_http_404.html,
+    тогда как при обычном обходе выдачи HTTP 404 по-прежнему сохраняет диагностический снимок."""
+
+    def setUp(self):
+        isolate(self)
+        fast_timing(self)
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                code = 410 if self.path.endswith("/gone") else 404
+                body = b"<html><head><title>Not Found</title></head><body>404</body></html>"
+                self.send_response(code)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        self.base = f"http://127.0.0.1:{self.srv.server_port}"
+
+    def test_verify_404_and_410_are_quiet_while_normal_get_keeps_snapshot(self):
+        cfg = settings.load()
+        cfg["sites"]["avito"]["mode"] = "http"
+        cfg["sites"]["cian"]["mode"] = "auto"
+        cfg["sites"]["yandex"]["mode"] = "auto"
+
+        rl = runlog.RunLog(901, "cian")
+        self.addCleanup(rl.close)
+
+        for cls, slug in ((Cian, "/flat/1"), (Avito, "/item/2"), (Yandex, "/offer/3/gone")):
+            s = cls(cfg, lambda m: None, None, lambda **k: None)
+            s.runlog = rl
+            self.addCleanup(s.close)
+            st, _, _ = s.verify({"source_id": "123", "url": self.base + slug})
+            self.assertEqual(st, "removed", cls.name)
+
+        rl.close()
+        log_txt = runlog.run_log_path(901).read_text(encoding="utf-8")
+        self.assertIn("GET 404", log_txt)
+        self.assertIn("GET 410", log_txt)
+        self.assertNotIn("ошибка сервера", log_txt)
+        self.assertEqual(list(runlog.SNAP_DIR.glob("000901_*")), [], "verify() не должен плодить снимки http_404/410")
+
+        # Обычный поисковый запрос без quiet_statuses по-прежнему пишет «ошибка сервера» и снимок http 404
+        rl_search = runlog.RunLog(902, "cian")
+        s_search = Cian(cfg, lambda m: None, None, lambda **k: None)
+        s_search.runlog = rl_search
+        self.addCleanup(s_search.close)
+        with self.assertRaises(IOError):
+            s_search.http.get(self.base + "/cat.php")
+        rl_search.close()
+        search_log = runlog.run_log_path(902).read_text(encoding="utf-8")
+        self.assertIn("ошибка сервера", search_log)
+        self.assertEqual(len(list(runlog.SNAP_DIR.glob("000902_*_http_404.html"))), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

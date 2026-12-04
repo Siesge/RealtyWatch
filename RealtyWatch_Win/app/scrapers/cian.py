@@ -141,6 +141,26 @@ _JS_STATE = """() => {
 }"""
 
 
+_OFFER_STATUS_RE = re.compile(r'"offer"\s*:\s*\{[^{}]*?"status"\s*:\s*"(\w+)"')
+_ARCHIVED_RE = re.compile(r'"isArchived"\s*:\s*true')
+_OFFER_PRICE_RE = re.compile(r'"bargainTerms"\s*:\s*\{[^{}]*?"price"\s*:\s*(\d+)[^{}]*?"currency"\s*:\s*"rur"')
+
+_JS_OFFER_STATE = """() => {
+  const cfg = window._cianConfig;
+  if (!cfg) return null;
+  const findOffer = (obj, depth = 0) => {
+    if (!obj || typeof obj !== 'object' || depth > 5) return null;
+    if (obj.offer && typeof obj.offer === 'object' && typeof obj.offer.status === 'string') return JSON.stringify({offer: obj.offer});
+    for (const v of (Array.isArray(obj) ? obj : Object.values(obj))) {
+      const hit = findOffer(v, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  return findOffer(cfg);
+}"""
+
+
 class Cian(Scraper):
     name = "cian"
     label = "ЦИАН"
@@ -169,7 +189,11 @@ class Cian(Scraper):
         return 'id="REQUEST-IP"' in head and "Forbidden" in head
 
     def is_ready(self, html, url):
-        return not self.is_blocked(html, url) and parse_state(html) is not None
+        if not html or self.is_blocked(html, url):
+            return False
+        if parse_state(html) is not None or _OFFER_STATUS_RE.search(html) is not None:
+            return True
+        return "/sale/" in (url or "") and ("Страница не найдена" in html or "Объявление удалено" in html)
 
     def _json_query(self, page, repair=None):
         f = self.cfg["filters"]
@@ -389,6 +413,8 @@ class Cian(Scraper):
         ck = self.checkpoint
         if ck.get("pass_finished"):
             ck.clear()
+            if self.mode == "auto" and not self._http_recently_blocked():
+                self.use_browser = False
         if self.mode == "auto" and not self.use_browser and (ck.get("use_browser") or self._http_recently_blocked()):
             self.use_browser = True
             if not ck.get("use_browser"):
@@ -609,9 +635,28 @@ class Cian(Scraper):
         self.log(f"вид ремонта: {', '.join(parts)}")
 
     def verify(self, row):
-        """Страница объявления: offer.status — published (активно), статус снятия или 404."""
+        """Страница объявления: offer.status — published (активно), статус снятия или 404.
+        В режиме auto/browser при блокировке ServicePipe на серии прямых HTTP GET переключается на браузер."""
+        def via_http():
+            r = self.http.get(row["url"], quiet_statuses=(404, 410))
+            return r.text, None, getattr(r, "status_code", 200)
+
+        def via_browser(b):
+            html = b.goto(row["url"])
+            raw = b.raw_html() if hasattr(b, "raw_html") else None
+            st_code = getattr(b, "last_status", None)
+            if st_code not in (404, 410) and not _OFFER_STATUS_RE.search(html or "") and not _OFFER_STATUS_RE.search(raw or ""):
+                if hasattr(b, "evaluate"):
+                    try:
+                        ev = b.evaluate(_JS_OFFER_STATE)
+                        if isinstance(ev, str) and ev:
+                            raw = ev
+                    except Exception:
+                        pass
+            return html, raw, st_code
+
         try:
-            h = self.http.get(row["url"]).text
+            h, raw_h, st_code = self._fetch_once(via_http, via_browser)
         except (Blocked, IpBanned):
             raise
         except IOError as e:
@@ -620,14 +665,17 @@ class Cian(Scraper):
             return None, None, None
         except Exception:
             return None, None, None
-        m = re.search(r'"offer":\{"category":"[^"]*","status":"(\w+)"', h)
-        if not m or str(row["source_id"]) not in h:
+        if st_code in (404, 410):
+            return "removed", f"на ЦИАН страница объявления не найдена ({st_code})", None
+        src = h if (h and _OFFER_STATUS_RE.search(h)) else (raw_h or h or "")
+        m = _OFFER_STATUS_RE.search(src)
+        if not m or str(row["source_id"]) not in src:
             return None, None, None  # не страница этого объявления (заглушка, редирект) — статус неизвестен
         status = m.group(1)
         if status in STATUS_PENDING:
             return None, None, None
-        archived = '"isArchived":true' in h[:2_000_000]
-        pm = re.search(r'"bargainTerms":\{[^{}]*?"price":(\d+)[^{}]*?"currency":"rur"', h)
+        archived = bool(_ARCHIVED_RE.search(src[:2_000_000]))
+        pm = _OFFER_PRICE_RE.search(src)
         price = int(pm.group(1)) if pm else None
         if status == "published" and not archived:
             return "active", "на ЦИАН объявление опубликовано, но не попало в поиск (дубль другого агента или цена вне фильтра)", price

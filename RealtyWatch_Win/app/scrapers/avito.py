@@ -30,6 +30,16 @@ RENOVATION = {
 
 # Состояние страницы объявления: closedItem=true — объявление закрыто (снято с публикации, продано, истёк срок)
 _CLOSED = re.compile(r'closedItem\\?"\s*:\s*(true|false)')
+# Заглушка закрытого/удалённого объявления, которую Авито отдаёт с HTTP 200 и тем же URL без карточки
+_CLOSED_STUB_TITLES = ("ошибка 404", "страница не найдена")
+_CLOSED_STUB_PHRASES = (
+    "объявление не посмотреть",
+    "объявление закрыто",
+    "объявление удалено",
+    "нет такого объявления",
+    "такого объявления нет",
+    "объявление снято с публикации",
+)
 
 _LD_ID = re.compile(r"_(\d+)/?$")
 # Карточки вне результатов поиска: карусели рекомендаций («Вам может понравиться» и т.п.)
@@ -124,8 +134,18 @@ class Avito(Scraper):
         return "проблема с IP" in (html or "")[:30000] and "js-firewall-form" not in (html or "")
 
     def is_ready(self, html, url):
-        # выдача, страница объявления или каталог (куда ведёт ссылка на удалённое объявление)
-        return any(m in html for m in ('data-marker="item"', 'data-marker="page-title/count"', 'data-marker="item-view/'))
+        # выдача, страница объявления, каталог или заглушка закрытого объявления (404 с кодом 200)
+        if any(m in html for m in ('data-marker="item"', 'data-marker="page-title/count"', 'data-marker="item-view/')):
+            return True
+        if not html or self.is_blocked(html, url) or self.is_ip_banned(html, url):
+            return False
+        head_low = rules.fix_homoglyphs(html[:12000]).lower()
+        if not any(t in head_low for t in _CLOSED_STUB_TITLES):
+            return False
+        try:
+            return self._is_closed_stub(lxml.html.fromstring(html), html, url)
+        except Exception:
+            return False
 
     def is_blocked(self, html, url):
         head = (html or "")[:6000]
@@ -260,6 +280,22 @@ class Avito(Scraper):
         self.finish(page, pages, limit, len(seen), declared)
         ck["pass_finished"] = True
 
+    def _is_closed_stub(self, doc, html, url):
+        """Заглушка удалённого/закрытого объявления Авито (HTTP 200 без item-view/item-id и без closedItem)."""
+        if not html or doc is None or self.is_blocked(html, url) or self.is_ip_banned(html, url):
+            return False
+        if (doc.xpath('//*[@data-marker="item-view/item-id"]')
+                or doc.xpath('//*[@data-marker="page-title/count"]')
+                or doc.xpath('//*[@data-marker="item"]')):
+            return False
+        title_txt = re.sub(r"[\s\xa0]+", " ", rules.fix_homoglyphs(" ".join(_txt(t) for t in doc.xpath("//title")))).strip().lower()
+        if not any(t in title_txt for t in _CLOSED_STUB_TITLES):
+            return False
+        body_els = doc.xpath("//h1 | //h2 | //p | //*[@data-marker='error-page']")
+        body_raw = " ".join(_txt(el) for el in body_els) if body_els else _txt(doc)
+        body_txt = re.sub(r"[\s\xa0]+", " ", rules.fix_homoglyphs(body_raw)).strip().lower()
+        return any(p in body_txt for p in _CLOSED_STUB_PHRASES)
+
     def _unknown_verify(self, html, sid):
         if html and not self._verify_snapped:
             self._verify_snapped = True
@@ -271,12 +307,13 @@ class Avito(Scraper):
 
     def verify(self, row):
         """Страница объявления. Снято — только по явному признаку: closedItem=true на странице,
-        404/410 или редирект со страницы объявления в каталог (объявления с таким номером больше нет)."""
+        заглушка 404 («Объявление не посмотреть» / «Объявление закрыто»), HTTP 404/410
+        или редирект со страницы объявления в каталог (объявления с таким номером больше нет)."""
         sid = str(row["source_id"])
 
         def via_http():
-            r = self.http.get(row["url"])
-            return r.text, str(r.url), r.status_code
+            r = self.http.get(row["url"], quiet_statuses=(404, 410))
+            return r.text, str(r.url), getattr(r, "status_code", 200)
 
         def via_browser(b):
             html = b.open_tab(None, row["url"])  # новая вкладка: выдача в первой остаётся открытой
@@ -302,10 +339,16 @@ class Avito(Scraper):
             if doc.xpath('//*[@data-marker="page-title/count"]') or doc.xpath('//*[@data-marker="item"]'):
                 self._verify_unknown = 0
                 return "removed", "на Авито объявления больше нет: ссылка ведёт в каталог", None
+            if self._is_closed_stub(doc, html, url):
+                self._verify_unknown = 0
+                return "removed", "на Авито объявление закрыто или удалено (страница 404)", None
             return self._unknown_verify(html, sid)
         id_el = doc.xpath('//*[@data-marker="item-view/item-id"]')
         m = _CLOSED.search(html)
         if not id_el or sid not in _txt(id_el[0]) or not m:
+            if not id_el and self._is_closed_stub(doc, html, url):
+                self._verify_unknown = 0
+                return "removed", "на Авито объявление закрыто или удалено (страница 404)", None
             return self._unknown_verify(html, sid)  # не распознана страница объявления — статус неизвестен
         self._verify_unknown = 0
         if m.group(1) == "true":
