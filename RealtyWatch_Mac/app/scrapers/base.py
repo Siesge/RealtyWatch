@@ -68,7 +68,7 @@ class Scraper:
 
     def set_checkpoint(self, data):
         self.checkpoint = dict(data or {})
-        if self.mode == "auto" and self.checkpoint.get("use_browser"):
+        if self.mode == "auto" and self.checkpoint.get("use_browser") and not self.checkpoint.get("pass_finished"):
             self.use_browser = True
 
     def save_checkpoint(self, advance=True, **updates):

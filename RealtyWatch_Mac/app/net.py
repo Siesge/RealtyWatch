@@ -70,7 +70,7 @@ class Http:
         if self.trace:
             self.trace(*a, **k)
 
-    def request(self, method, url, **kw):
+    def request(self, method, url, quiet_statuses=(), **kw):
         for attempt in range(len(self.RETRY_WAITS) + 1):
             t0 = time.time()
             try:
@@ -97,7 +97,11 @@ class Http:
                 pause(self.RETRY_WAITS[attempt], self.stop)
                 continue
             if r.status_code >= 400:
-                self._trace("http", method, url, r.status_code, ms, len(text), "ошибка сервера", text, f"http {r.status_code}")
+                if quiet_statuses and r.status_code in quiet_statuses:
+                    self._trace("http", method, url, r.status_code, ms, len(text),
+                                "" if str(r.url) == url else f"→ {r.url}")
+                else:
+                    self._trace("http", method, url, r.status_code, ms, len(text), "ошибка сервера", text, f"http {r.status_code}")
                 raise IOError(f"HTTP {r.status_code} {url}")
             self._trace("http", method, url, r.status_code, ms, len(text), "" if str(r.url) == url else f"→ {r.url}")
             return r

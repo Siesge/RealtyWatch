@@ -1,5 +1,8 @@
-"""Яндекс Недвижимость: window.INITIAL_STATE из HTML выдачи (одинаково для HTTP и браузера)."""
+"""Яндекс Недвижимость: window.INITIAL_STATE из выдачи (HTTP и браузер) + автодробление диапазона цены > 500 шт."""
+import inspect
 import json
+import math
+import re
 from urllib.parse import urlencode
 
 from .. import rules
@@ -7,6 +10,10 @@ from ..net import Blocked, IpBanned
 from .base import Scraper, to_float, to_int
 
 YALTA_CITY_RGID = "682310"
+PAGE_CAP = 25          # жёсткий потолок пагинации Яндекс Недвижимости (25 стр. × 20 = 500 объявлений)
+ITEM_CAP = 500
+PER_PAGE = 20
+_STATE_RE = re.compile(r"window\.INITIAL_STATE\s*=\s*")
 
 RENOVATION = {
     "DESIGNER_RENOVATION": "design", "PRIME_RENOVATION": "design",
@@ -21,12 +28,27 @@ SELLER = {"OWNER": "owner", "AGENCY": "agent", "AGENT": "agent", "DEVELOPER": "d
 
 
 def parse_state(html):
-    a = html.find("window.INITIAL_STATE = ")
-    if a < 0:
+    if not html:
         return None
-    a += len("window.INITIAL_STATE = ")
-    b = html.find("</script>", a)
-    return json.loads(html[a:b].strip().rstrip(";"))
+    m = _STATE_RE.search(html)
+    if not m:
+        return None
+    pos = m.end()
+    n = len(html)
+    while pos < n and html[pos].isspace():
+        pos += 1
+    try:
+        data, _ = json.JSONDecoder().raw_decode(html, pos)
+        return data if isinstance(data, dict) else None
+    except ValueError:
+        b = html.find("</script>", pos)
+        if b < 0:
+            return None
+        try:
+            data = json.loads(html[pos:b].strip().rstrip(";"))
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            return None
 
 
 def _abs(u):
@@ -36,13 +58,28 @@ def _abs(u):
 class Yandex(Scraper):
     name = "yandex"
     label = "Яндекс"
+    MAX_SPLIT_DEPTH = 12
 
     def is_blocked(self, html, url):
-        return "showcaptcha" in url or "smartcaptcha" in (html or "")[:20000].lower()
+        return "showcaptcha" in (url or "") or "smartcaptcha" in (html or "")[:20000].lower()
 
-    def _page_url(self, index):
+    def is_ready(self, html, url):
+        # В браузере к моменту завершения загрузки клиентские скрипты Яндекса удаляют <script> с INITIAL_STATE из DOM,
+        # но оставляют __ROUTER_SNAPSHOT__ и карточки /offer/
+        if not html or self.is_blocked(html, url):
+            return False
+        return (
+            "window.INITIAL_STATE" in html
+            or "__ROUTER_SNAPSHOT__" in html
+            or "/offer/" in html
+            or "OffersSerp" in html
+        )
+
+    def _page_url(self, index, price_min=None, price_max=None):
         f = self.cfg["filters"]
-        p = [("priceMin", f["price_min"]), ("priceMax", f["price_max"]), ("areaMin", f["area_min"])]
+        lo = f["price_min"] if price_min is None else price_min
+        hi = f["price_max"] if price_max is None else price_max
+        p = [("priceMin", lo), ("priceMax", hi), ("areaMin", f["area_min"])]
         p += [("roomsTotal", r) for r in f["rooms"]]
         # Сортировка по дате обязательна: в выдаче «по релевантности» платные объявления повторяются
         # на каждой странице (одно и то же до 14 раз) и вытесняют ~15% обычных — они терялись и считались снятыми
@@ -51,10 +88,29 @@ class Yandex(Scraper):
             p.append(("page", index + 1))  # в URL нумерация с 1, page=2 — вторая страница
         return f"https://realty.yandex.ru/{self.site['region_path']}/kupit/kvartira/?" + urlencode(p)
 
-    def _load(self, index):
-        url = self._page_url(index)
-        html = self.fetch(lambda: self.http.get(url).text, lambda b: b.goto(url))
-        st = parse_state(html)
+    def _fetch_state(self, url):
+        def via_http():
+            return parse_state(self.http.get(url).text)
+
+        def via_browser(b):
+            html = b.goto(url)
+            st = parse_state(b.raw_html()) if hasattr(b, "raw_html") else None
+            if not st and hasattr(b, "evaluate"):
+                try:
+                    ev = b.evaluate("() => window.INITIAL_STATE || null")
+                    if isinstance(ev, dict):
+                        st = ev
+                except Exception:
+                    st = None
+            if not st:
+                st = parse_state(html)
+            return st
+
+        return self.fetch(via_http, via_browser)
+
+    def _load(self, index, price_min=None, price_max=None):
+        url = self._page_url(index, price_min=price_min, price_max=price_max)
+        st = self._fetch_state(url)
         if not st:
             self.snapshot_last("нет INITIAL_STATE")
             raise IOError("Яндекс: нет INITIAL_STATE на странице")
@@ -69,41 +125,201 @@ class Yandex(Scraper):
         ck = self.checkpoint
         if ck.get("pass_finished"):
             ck.clear()
+        f = self.cfg["filters"]
+        root_lo, root_hi = int(f["price_min"]), int(f["price_max"])
+        limit = self.site.get("max_pages", 40)
+
+        sig_params = list(inspect.signature(self._load).parameters.values())
+        accepts_bounds = (
+            len(sig_params) >= 3
+            or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig_params)
+        )
+
+        def call_load(idx, lo, hi):
+            if (not split_active and (lo, hi) == (root_lo, root_hi)) or not accepts_bounds:
+                return self._load(idx)
+            return self._load(idx, lo, hi)
+
+        if "ranges" in ck:
+            queue = [[int(r[0]), int(r[1]), int(r[2])] for r in ck["ranges"]]
+        else:
+            queue = [[root_lo, root_hi, 0]]
+        split_active = bool(ck.get("split_active", False))
         index = int(ck.get("index", 0))
         pages = int(ck.get("pages", 1))
-        limit = self.site.get("max_pages", 40)
         total = ck.get("total")
         ids = set(ck.get("ids") or ())
-        if index > 0:
-            self.log(f"продолжение со страницы {index + 1}" + (f" из {min(pages, limit)}" if pages > 1 else ""))
-            self.progress(page=index, pages=min(pages, limit), total=total)
-        while index < pages and index < limit:
-            offers, pager = self._load(index)
-            pages = pager.get("totalPages") or pages or 1
-            total = pager.get("totalItems", total)
-            if not offers and index + 1 < pages:
-                self.log(f"страница {index + 1}/{pages} пустая — повторяю")
-                self.wait()
-                offers, pager = self._load(index)
-                if not offers:
-                    self.empty_page(index + 1, pages)
-            self.progress(page=index + 1, pages=min(pages, limit), total=pager.get("totalItems", total))
-            self.log(f"страница {index + 1}/{pages}: {len(offers)} объявлений")
-            for o in offers:
-                ids.add(str(o.get("offerId")))
-                if o.get("offerType") == "SELL" and o.get("offerCategory") in (None, "APARTMENT"):
-                    yield self._normalize(o)
-            index += 1
-            self.save_checkpoint(index=index, pages=pages, total=total, ids=sorted(ids))
-            if index < pages and index < limit:
-                self.wait()
-        self.finish(index + 1, pages, limit, len(ids), total)
+        done_steps = int(ck.get("done_steps", index))
+        planned_steps = int(ck.get("planned_steps", min(pages, limit)))
+        truncated_by_limit = bool(ck.get("truncated_by_limit", False))
+        last_single_pages = int(ck.get("last_single_pages", pages))
+        prev_ratio = (done_steps / planned_steps) if (split_active and planned_steps > 0 and done_steps <= planned_steps) else 0.0
+
+        if done_steps > 0 and queue:
+            if not split_active:
+                self.log(f"продолжение со страницы {index + 1}" + (f" из {min(pages, limit)}" if pages > 1 else ""))
+                self.progress(page=index, pages=min(pages, limit), total=total)
+            else:
+                cur_lo, cur_hi, _ = queue[0]
+                self.log(f"продолжение сбора (диапазон {cur_lo:,}–{cur_hi:,} ₽, страница {index + 1})".replace(",", " "))
+                self.progress(page=min(done_steps, max(done_steps, planned_steps)), pages=max(done_steps, planned_steps), total=total)
+
+        while queue:
+            lo, hi, depth = queue[0]
+            range_lbl = f"[{lo:,}–{hi:,} ₽] ".replace(",", " ") if split_active else ""
+            prefetched = None
+            if index == 0:
+                offers, pager = call_load(0, lo, hi)
+                r_total = pager.get("totalItems")
+                r_pages = pager.get("totalPages")
+                if not split_active:
+                    pages = r_pages or pages or 1
+                    if r_total is not None:
+                        total = r_total
+                else:
+                    if not offers and not r_pages:
+                        done_steps += 1
+                        queue.pop(0)
+                        pages = 1
+                        if not queue:
+                            planned_steps = done_steps
+                        else:
+                            planned_steps = max(planned_steps, done_steps + len(queue))
+                        prev_ratio = max(prev_ratio, done_steps / max(1, planned_steps))
+                        self.progress(page=min(done_steps, planned_steps), pages=max(1, planned_steps), total=total)
+                        self.log(f"{range_lbl}объявлений нет")
+                        self.save_checkpoint(
+                            ranges=queue, split_active=True, index=0, pages=1, total=total,
+                            done_steps=done_steps, planned_steps=planned_steps,
+                            truncated_by_limit=truncated_by_limit, last_single_pages=last_single_pages,
+                            ids=sorted(ids),
+                        )
+                        if queue:
+                            self.wait()
+                        continue
+                    pages = r_pages or 1
+
+                if pages >= PAGE_CAP and (r_total or 0) > ITEM_CAP:
+                    if lo < hi and depth < self.MAX_SPLIT_DEPTH:
+                        for o in offers:
+                            oid = str(o.get("offerId"))
+                            if oid in ids:
+                                continue
+                            ids.add(oid)
+                            if o.get("offerType") == "SELL" and o.get("offerCategory") in (None, "APARTMENT"):
+                                yield self._normalize(o)
+                        mid = (lo + hi) // 2
+                        was_split = split_active
+                        split_active = True
+                        queue = [[lo, mid, depth + 1], [mid + 1, hi, depth + 1]] + queue[1:]
+                        done_steps += 1
+                        if not was_split:
+                            est = math.ceil((total or r_total or 0) / PER_PAGE) + 2
+                            planned_steps = max(planned_steps, est, done_steps + len(queue))
+                        else:
+                            planned_steps = max(planned_steps + 1, done_steps + 1)
+                        prev_ratio = max(prev_ratio, done_steps / max(1, planned_steps))
+                        self.progress(page=min(done_steps, planned_steps), pages=max(1, planned_steps), total=total)
+                        self.log(
+                            f"диапазон {lo:,}–{hi:,} ₽: заявлено {r_total} объявлений (потолок {PAGE_CAP} стр. / {ITEM_CAP} шт.) — "
+                            f"делю на {lo:,}–{mid:,} и {mid + 1:,}–{hi:,} ₽".replace(",", " ")
+                        )
+                        self.save_checkpoint(
+                            ranges=queue, split_active=True, index=0, pages=1, total=total,
+                            done_steps=done_steps, planned_steps=planned_steps,
+                            truncated_by_limit=truncated_by_limit, last_single_pages=last_single_pages,
+                            ids=sorted(ids),
+                        )
+                        self.wait()
+                        continue
+                    self.log(
+                        f"⚠ диапазон {lo:,}–{hi:,} ₽ содержит {r_total} объявлений, но дальше дробить нельзя — "
+                        f"читаю доступные {min(pages, limit)} стр.".replace(",", " ")
+                    )
+                prefetched = (offers, pager)
+
+            while index < pages and index < limit:
+                if prefetched is not None:
+                    offers, pager = prefetched
+                    prefetched = None
+                else:
+                    offers, pager = call_load(index, lo, hi)
+                pages = pager.get("totalPages") or pages or 1
+                if not split_active:
+                    total = pager.get("totalItems", total)
+                if not offers and index + 1 < pages:
+                    self.log(f"{range_lbl}страница {index + 1}/{pages} пустая — повторяю")
+                    self.wait()
+                    offers, pager = call_load(index, lo, hi)
+                    if not offers:
+                        self.empty_page(index + 1, pages)
+                done_steps += 1
+                rem_cur = max(0, min(pages, limit) - (index + 1))
+                rem_other = len(queue) - 1
+                if not split_active:
+                    planned_steps = min(pages, limit)
+                    prog_page = index + 1
+                else:
+                    if rem_cur == 0 and rem_other == 0:
+                        planned_steps = done_steps
+                    else:
+                        min_needed = done_steps + rem_cur + rem_other
+                        if min_needed > planned_steps and (done_steps / min_needed) >= prev_ratio:
+                            planned_steps = min_needed
+                        else:
+                            planned_steps = max(planned_steps, done_steps + 1)
+                    prog_page = min(done_steps, planned_steps)
+                    prev_ratio = max(prev_ratio, prog_page / max(1, planned_steps))
+                self.progress(page=prog_page, pages=max(1, planned_steps), total=total)
+                self.log(f"{range_lbl}страница {index + 1}/{pages}: {len(offers)} объявлений")
+                for o in offers:
+                    oid = str(o.get("offerId"))
+                    if oid in ids:
+                        continue
+                    ids.add(oid)
+                    if o.get("offerType") == "SELL" and o.get("offerCategory") in (None, "APARTMENT"):
+                        yield self._normalize(o)
+                index += 1
+                is_range_done = not (index < pages and index < limit)
+                if is_range_done:
+                    if index < pages:
+                        truncated_by_limit = True
+                    last_single_pages = pages
+                    next_queue = queue[1:]
+                    self.save_checkpoint(
+                        ranges=next_queue, split_active=split_active,
+                        index=0 if split_active else index,
+                        pages=1 if split_active else pages,
+                        total=total, done_steps=done_steps, planned_steps=planned_steps,
+                        truncated_by_limit=truncated_by_limit, last_single_pages=last_single_pages,
+                        ids=sorted(ids),
+                    )
+                else:
+                    self.save_checkpoint(
+                        ranges=queue, split_active=split_active, index=index, pages=pages,
+                        total=total, done_steps=done_steps, planned_steps=planned_steps,
+                        truncated_by_limit=truncated_by_limit, last_single_pages=last_single_pages,
+                        ids=sorted(ids),
+                    )
+                if not is_range_done or len(queue) > 1:
+                    self.wait()
+            queue.pop(0)
+            if split_active:
+                index = 0
+                pages = 1
+
+        if not split_active:
+            self.finish(index + 1, last_single_pages, limit, len(ids), total)
+        elif truncated_by_limit:
+            self.finish(done_steps + 1, max(done_steps + 1, limit + 1), limit, len(ids), total)
+        else:
+            self.finish(done_steps + 1, max(1, done_steps), limit, len(ids), total)
         ck["pass_finished"] = True
 
     def verify(self, row):
         """Страница объявления: offerCard.card.active / obsolete."""
         try:
-            st = parse_state(self.http.get(row["url"]).text)
+            st = parse_state(self.http.get(row["url"], quiet_statuses=(404, 410)).text)
         except (Blocked, IpBanned):
             raise
         except IOError as e:

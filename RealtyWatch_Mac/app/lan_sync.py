@@ -279,7 +279,7 @@ def _disable_udp_connreset(sock: socket.socket) -> None:
         pass
 
 
-CURRENT_LAN_APP_VERSION = "1.8.2"
+CURRENT_LAN_APP_VERSION = "1.8.3"
 _LAN_VER_RE = re.compile(r"\bv?(\d+(?:\.\d+)+)\b")
 
 
@@ -292,7 +292,7 @@ def _local_platform_name() -> str:
 
 
 def current_lan_app_version(app_root: Path | None = None) -> str:
-    """Возвращает строку текущей версии приложения из version.txt (с фолбэком '1.8.2')."""
+    """Возвращает строку текущей версии приложения из version.txt (с фолбэком '1.8.3')."""
     vf = Path(app_root or paths.ROOT) / "version.txt"
     try:
         first = vf.read_text(encoding="utf-8-sig").strip().splitlines()[0]
