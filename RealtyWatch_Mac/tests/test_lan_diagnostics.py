@@ -1089,12 +1089,12 @@ class MacOSNetworkingAndIdentityTests(Case):
             with self.assertRaises(ValueError):
                 lan_sync.service.allow_firewall()
 
-        # Проверка чтения версии из version.txt и фолбэка 1.8.3
+        # Проверка чтения версии из version.txt и фолбэка 1.8.4
         fake_root = self.dir / "bundle_res"
         fake_root.mkdir(parents=True, exist_ok=True)
-        self.assertEqual(lan_sync.current_lan_app_version(fake_root), "1.8.3")
-        (fake_root / "version.txt").write_text("RealtyWatch 1.8.3, сборка 2026-12-04, коммит f23f6af\n", encoding="utf-8")
-        self.assertEqual(lan_sync.current_lan_app_version(fake_root), "1.8.3")
+        self.assertEqual(lan_sync.current_lan_app_version(fake_root), "1.8.4")
+        (fake_root / "version.txt").write_text("RealtyWatch 1.8.4, сборка 2026-12-22, коммит e4dd30b\n", encoding="utf-8")
+        self.assertEqual(lan_sync.current_lan_app_version(fake_root), "1.8.4")
         (fake_root / "version.txt").write_text("RealtyWatch 1.9.0, сборка 2026-12-01\n", encoding="utf-8")
         self.assertEqual(lan_sync.current_lan_app_version(fake_root), "1.9.0")
 

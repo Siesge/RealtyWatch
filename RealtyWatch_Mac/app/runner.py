@@ -1,6 +1,7 @@
 """Запуск парсеров в фоновых потоках, автоповтор с чекпоинта, продолжение незавершённых сборов и журнал."""
 import json
 import logging
+import statistics
 import threading
 import traceback
 from collections import deque
@@ -16,6 +17,8 @@ from .scrapers import SCRAPERS
 # и времени с прошлого раза, см. history.expected_gone) + MASS_MARGIN, но не меньше MASS_SHARE (и MASS_MIN штук)
 # и не больше MASS_CAP. Пауза в несколько дней — около 25%, месяц — ~40%, три месяца — ~70%, полгода — ~95%.
 MASS_SHARE, MASS_MIN, MASS_MARGIN, MASS_CAP = 0.25, 20, 0.20, 0.95
+LONG_GAP_DAYS, LONG_GAP_MAX_DROP = 7.0, 0.65
+LONG_GAP_MIN_RUNS, LONG_GAP_HISTORY_WINDOW, LONG_GAP_MIN_COLLECTED_RATIO = 3, 5, 0.70
 SOURCE_LABEL = {"cian": "ЦИАН", "avito": "Авито", "yandex": "Яндекс"}
 STATE_LABEL = {"done": "готово", "partial": "неполный", "error": "ошибка", "blocked": "блокировка", "stopped": "остановлено"}
 
@@ -277,10 +280,13 @@ class RunManager:
                     self.launches[lkey]["all_run_ids"].add(run_id)
             counts = {"found": 0, "new": 0, "changed": 0, "excluded": 0, "details": 0}
             seen = set()
-            prev_seen = dict(con.execute(
-                "SELECT source_id, last_seen FROM listings WHERE source=? AND active=1 AND COALESCE(imported_only, 0)=0",
+            prev_rows = con.execute(
+                "SELECT source_id, last_seen, COALESCE(missed, 0) AS missed FROM listings "
+                "WHERE source=? AND active=1 AND COALESCE(imported_only, 0)=0",
                 (source,),
-            ).fetchall())
+            ).fetchall()
+            prev_seen = {str(r["source_id"]): r["last_seen"] for r in prev_rows}
+            prev_fresh = {str(r["source_id"]) for r in prev_rows if not r["missed"]}
             scraper_ckpt = {}
             base_requests = 0
             total_captchas = 0
@@ -301,6 +307,7 @@ class RunManager:
             counts.update(saved.get("counts") or {})
             seen = {str(x) for x in (saved.get("seen") or ())}
             prev_seen = dict(saved.get("prev_seen") or {})
+            prev_fresh = {str(x) for x in saved["prev_fresh"]} if "prev_fresh" in saved and saved["prev_fresh"] is not None else None
             scraper_ckpt = dict(saved.get("scraper") or {})
             base_requests = int(saved.get("requests") if saved.get("requests") is not None else ((row["requests"] if row else 0) or 0))
             total_captchas = int(saved.get("captchas") or 0)
@@ -356,6 +363,7 @@ class RunManager:
                 "counts": dict(counts),
                 "seen": sorted(seen),
                 "prev_seen": prev_seen,
+                "prev_fresh": sorted(prev_fresh) if prev_fresh is not None else None,
                 "scraper": dict(scraper_ckpt),
                 "requests": base_requests + rl.requests,
                 "captchas": total_captchas,
@@ -395,7 +403,9 @@ class RunManager:
                     if scraper.declared is not None:
                         last_declared = scraper.declared
                     if scraper.complete:
-                        removed, notes = self._handle_missing(con, scraper, seen, prev_seen, started, run_id, lg, stop)
+                        removed, notes = self._handle_missing(
+                            con, scraper, seen, prev_seen, started, run_id, lg, stop, prev_fresh=prev_fresh
+                        )
                         # Квартира снята, только когда её не осталось ни на одном сайте: пропажу с одного
                         # сайта считаем потерей ссылки, а не снятием с продажи
                         off = offsale.reconcile(con, run_id, lg)
@@ -559,7 +569,7 @@ class RunManager:
             except Exception:
                 log.error(traceback.format_exc())
 
-    def _handle_missing(self, con, scraper, seen, prev_seen, started, run_id, lg, stop):
+    def _handle_missing(self, con, scraper, seen, prev_seen, started, run_id, lg, stop, prev_fresh=None):
         """Объявления, пропавшие из полной выдачи, проверяются на своих страницах.
         Снятым считается только то, что сайт явно показывает снятым (статус, закрыто) или не находит (404,
         редирект в каталог). Если проверить не удалось, объявление остаётся в продаже с отметкой «нет в поиске»
@@ -568,18 +578,41 @@ class RunManager:
         cand = [r for r in db.missing(con, scraper.name, seen) if str(r["source_id"]) not in skip]
         if not cand:
             return 0, []
-        eff_prev = {k: v for k, v in prev_seen.items() if str(k) not in skip} if skip else prev_seen
-        limit_n, expected, tau, gap = mass_limit(con, scraper.name, eff_prev, started)
-        active = len(eff_prev)
-        if len(cand) > limit_n:
-            scraper.complete = False
-            scraper.incomplete_reason = f"пропало {len(cand)} из {active} за {gap:g} дн. — больше допуска {limit_n:.0f}"
-            lg(f"⚠ из поиска пропало {len(cand)} из {active} объявлений за {gap:g} дн. — больше, чем рынок успевает снять "
-               f"(ожидаемо ~{expected:.0f}, допуск {limit_n:.0f} при сроке жизни объявления ~{tau:.0f} дн.). "
-               "Похоже на сбой выдачи — снятие не проверяется")
-            return 0, [f"пропало {len(cand)} из {active} за {gap:g} дн., допуск {limit_n:.0f} — похоже на сбой выдачи, снятие не проверялось"]
+        eff_prev = {str(k): v for k, v in prev_seen.items() if str(k) not in skip} if skip else {str(k): v for k, v in prev_seen.items()}
+        fresh_cand = [r for r in cand if not (r.get("missed") or 0)]
+        stale_cand = [r for r in cand if (r.get("missed") or 0) > 0]
+        if prev_fresh is not None:
+            fresh_ids = {str(x) for x in prev_fresh} - skip
+        else:
+            fresh_ids = {
+                str(r[0])
+                for r in con.execute(
+                    "SELECT source_id FROM listings WHERE source=? AND active=1 "
+                    "AND COALESCE(imported_only, 0)=0 AND COALESCE(missed, 0)=0",
+                    (scraper.name,),
+                ).fetchall()
+            }
+        fresh_prev = {k: v for k, v in eff_prev.items() if k in fresh_ids}
+        if fresh_cand and fresh_prev:
+            limit_n, expected, tau, gap = mass_limit(con, scraper.name, fresh_prev, started)
+            active = len(fresh_prev)
+            if len(fresh_cand) > limit_n:
+                med = long_gap_healthy(con, scraper.name, run_id, len(seen), len(fresh_cand), active, gap)
+                if med is not None:
+                    lg(f"длительный перерыв {gap:g} дн.: новых пропаж {len(fresh_cand)} из {active} "
+                       f"(допуск модели {limit_n:.0f}), но собрано {len(seen)} (норма ~{med:.0f}) — "
+                       "считаю выдачу исправной и проверяю снятие")
+                else:
+                    stale_note = f" (ещё {len(stale_cand)} из прошлых прогонов)" if stale_cand else ""
+                    scraper.complete = False
+                    scraper.incomplete_reason = f"пропало {len(fresh_cand)} из {active} за {gap:g} дн. — больше допуска {limit_n:.0f}"
+                    lg(f"⚠ из поиска пропало {len(fresh_cand)} из {active} объявлений за {gap:g} дн.{stale_note} — больше, чем рынок успевает снять "
+                       f"(ожидаемо ~{expected:.0f}, допуск {limit_n:.0f} при сроке жизни объявления ~{tau:.0f} дн.). "
+                       "Похоже на сбой выдачи — снятие не проверяется")
+                    return 0, [f"пропало {len(fresh_cand)} из {active} за {gap:g} дн., допуск {limit_n:.0f} — похоже на сбой выдачи, снятие не проверялось"]
         limit = scraper.site.get("max_verify", 300)
-        lg(f"не найдено в поиске: {len(cand)} — проверяю страницы объявлений" + (f" (не больше {limit})" if len(cand) > limit else ""))
+        split_info = f" (новых {len(fresh_cand)}, из прошлых прогонов {len(stale_cand)})" if stale_cand else ""
+        lg(f"не найдено в поиске: {len(cand)}{split_info} — проверяю страницы объявлений" + (f" (не больше {limit})" if len(cand) > limit else ""))
         cand.sort(key=lambda r: -(r.get("missed") or 0))  # дольше всех без подтверждения — первыми
         removed = unknown = 0
         aborted = None
@@ -655,6 +688,29 @@ def mass_limit(con, source, prev_seen, started):
     limit_n = min(MASS_CAP * n, max(MASS_MIN, MASS_SHARE * n, expected + MASS_MARGIN * n))
     gap = round(sorted(gaps)[len(gaps) // 2], 1) if gaps else 0
     return limit_n, expected, tau, gap
+
+
+def long_gap_healthy(con, source, run_id, seen_count, fresh_missing_count, fresh_active_count, gap):
+    """После перерыва >= 7 дн. естественное обновление выдачи может превысить консервативный mass_limit.
+    Если новых пропаж не больше 65% от свежей базы, а сбор принёс >= 70% от медианы последних успешных
+    прогонов этого сайта (не менее 3 завершённых прогонов), возвращает медиану; иначе None."""
+    if gap < LONG_GAP_DAYS or fresh_active_count <= 0:
+        return None
+    if fresh_missing_count > LONG_GAP_MAX_DROP * fresh_active_count:
+        return None
+    rows = con.execute(
+        "SELECT COALESCE(collected, found, 0) FROM runs "
+        "WHERE source=? AND status='done' AND id!=? AND COALESCE(collected, found, 0) > 0 "
+        "ORDER BY id DESC LIMIT ?",
+        (source, int(run_id or 0), LONG_GAP_HISTORY_WINDOW),
+    ).fetchall()
+    prev = [int(r[0]) for r in rows]
+    if len(prev) < LONG_GAP_MIN_RUNS:
+        return None
+    med = float(statistics.median(prev))
+    if med <= 0 or seen_count < LONG_GAP_MIN_COLLECTED_RATIO * med:
+        return None
+    return med
 
 
 manager = RunManager()

@@ -40,6 +40,13 @@ def _snapshot(dest):
     src.close()
 
 
+def _safe_size(p: Path) -> int:
+    try:
+        return p.stat().st_size
+    except OSError:
+        return 0
+
+
 def stats():
     con = db.connect()
     r = con.execute("""SELECT COUNT(*) n, COUNT(DISTINCT object_id) objects, SUM(excluded IS NULL AND active=1) passing,
@@ -47,17 +54,12 @@ def stats():
     manual_merges = len(dedupe.active_manual_merges(con)[0])
     con.close()
     img_files = [p for p in IMAGES.rglob("*") if p.is_file() and p.suffix != ".part"]
-    db_size = 0
-    for _p in DB_DIR.glob("realty.db*"):
-        try:
-            db_size += _p.stat().st_size
-        except OSError:
-            pass
+    db_size = sum(_safe_size(p) for p in DB_DIR.glob("realty.db*") if not p.name.lower().endswith(".tmp"))
     backups = sorted(BACKUPS.glob("*.zip"), key=lambda p: p.stat().st_mtime) if BACKUPS.exists() else []
     last = backups[-1] if backups else None
     return {"listings": r["n"], "objects": r["objects"], "passing": r["passing"] or 0, "likes": r["likes"],
             "manual_merges": manual_merges,
-            "images": len(img_files), "size_mb": round((db_size + sum(p.stat().st_size for p in img_files)) / 2**20, 1),
+            "images": len(img_files), "size_mb": round((db_size + sum(_safe_size(p) for p in img_files)) / 2**20, 1),
             "folder": str(DB_DIR), "backups": len(backups),
             "last_backup": {"name": last.name, "ts": datetime.fromtimestamp(last.stat().st_mtime).isoformat(timespec="seconds"),
                             "mb": round(last.stat().st_size / 2**20, 1)} if last else None}

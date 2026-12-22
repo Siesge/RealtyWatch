@@ -188,6 +188,101 @@ class AvitoRemoval(Case):
         self.assertEqual(counts("avito")["removed"], 0)
         self.assertEqual(last_run()["status"], "partial")
 
+    def test_stale_missed_tail_does_not_deadlock_mass_limit(self):
+        """Старый хвост missed >= 1 (оставшийся из-за лимита max_verify=20 на Авито) не должен складываться
+        с новыми пропажами при коротком gap и блокировать разбор хвоста вечным статусом partial."""
+        now = datetime.now()
+        t_old = (now - timedelta(days=15)).isoformat(timespec="seconds")
+        t_recent = (now - timedelta(days=2)).isoformat(timespec="seconds")
+        stale_ids = {r["source_id"] for r in self.rows[-65:]}
+        fresh_gone_ids = {r["source_id"] for r in self.rows[-80:-65]}  # 15 новых пропаж из 135 свежих (< 25%)
+        present = self.rows[:-80]  # 120 свежих остались в выдаче
+
+        c = con()
+        for r in self.rows:
+            if r["source_id"] in stale_ids:
+                c.execute("UPDATE listings SET missed=1, last_seen=? WHERE source='avito' AND source_id=?",
+                          (t_old, r["source_id"]))
+            else:
+                c.execute("UPDATE listings SET missed=0, last_seen=? WHERE source='avito' AND source_id=?",
+                          (t_recent, r["source_id"]))
+        c.commit()
+
+        verified = []
+
+        def check_verify(row):
+            verified.append(row["source_id"])
+            if len(verified) <= 5:
+                return "removed", "на Авито объявление закрыто", None
+            return UNKNOWN
+
+        # Всего cand = 65 + 15 = 80 (раньше при n=200 и медианном gap=2 дн. допуск был 50 -> вечный partial!).
+        # Теперь новых пропаж 15 из 135 свежих (допуск ~34) -> прогон done, старый хвост разбирается!
+        run("avito", avito(lambda p: avito_page(present[(p - 1) * 50: p * 50], len(present)), verify=check_verify))
+        self.assertEqual(last_run()["status"], "done")
+        self.assertEqual(len(verified), 20, "Авито проверяет max_verify=20 карточек (начиная со старого хвоста missed=1)")
+        self.assertTrue(set(verified).issubset(stale_ids), "первыми проверяются именно объявления с missed >= 1")
+        # 5 подтверждённо закрытых + 60 остальных из старого хвоста (у них missed стал 2 == GONE_AFTER) = все 65 сняты!
+        self.assertEqual(counts("avito")["removed"], 65)
+        for sid in fresh_gone_ids:
+            row = c.execute("SELECT active, missed FROM listings WHERE source='avito' AND source_id=?", (sid,)).fetchone()
+            self.assertEqual(tuple(row), (1, 1), "новые пропажи получили missed=1 до следующего прогона")
+
+    def test_long_pause_healthy_collection_bypasses_mass_limit_but_real_drop_stays_partial(self):
+        """После перерыва >= 7 дн. прогон с >= 3 прошлыми done-сборами, нормальным объёмом выдачи (>= 70% медианы)
+        и долей пропаж <= 65% считается done; при просадке объёма или обвале > 65% срабатывает защита partial."""
+        c = con()
+        old_ts = (datetime.now() - timedelta(days=15, hours=10)).isoformat(timespec="seconds")
+        c.execute("UPDATE listings SET last_seen=?, missed=0 WHERE source='avito'", (old_ts,))
+        # В setUp уже есть 1 успешный прогон на 200 шт.; добавляем ещё 2 исторических done-прогона (итого 3, медиана 200)
+        for col in (195, 205):
+            c.execute(
+                "INSERT INTO runs(source, mode, started, finished, status, collected, found) VALUES('avito','auto',?,?,'done',?,?)",
+                (old_ts, old_ts, col, col),
+            )
+        c.commit()
+
+        # 1) Реальный обрыв пагинации после долгой паузы: пропало 84 (42%), новых 0 -> собрано 116 < 0.70 * 200 (140) -> partial!
+        kept_116 = self.rows[:116]
+        run("avito", avito(lambda p: avito_page(kept_116[(p - 1) * 50: p * 50], len(kept_116)),
+                           verify=lambda r: ("removed", "не должно вызываться", None)))
+        self.assertEqual(last_run()["status"], "partial")
+        self.assertEqual(counts("avito")["removed"], 0)
+
+        # Восстанавливаем last_seen=old_ts у тех 116 объявлений, которые обновил предыдущий partial-прогон,
+        # и проверяем обвал > 65% (пропало 140 из 200 = 70%), даже если пришло 90 новых (собрано 150 >= 140) -> partial!
+        c.execute("UPDATE listings SET last_seen=?, missed=0 WHERE source='avito'", (old_ts,))
+        c.commit()
+        new_90 = listings("avito", 90, seed=501)
+        for i, r in enumerate(new_90):
+            r["source_id"] = str(91_000_000 + i)
+        wipeout_feed = self.rows[:60] + new_90  # собрано 150 >= 140, но из старых 200 пропало 140 (70% > 65%)
+        run("avito", avito(lambda p: avito_page(wipeout_feed[(p - 1) * 50: p * 50], len(wipeout_feed)),
+                           verify=lambda r: ("removed", "не должно вызываться", None)))
+        self.assertEqual(last_run()["status"], "partial")
+        self.assertEqual(counts("avito")["removed"], 0)
+
+        # Удаляем добавленные в wipeout_feed 90 новых строк, возвращаем чистую базу из 200 старых объявлений (15.4 дн. назад)
+        c.execute("DELETE FROM listings WHERE source='avito' AND source_id LIKE '91%'")
+        c.execute("UPDATE listings SET last_seen=?, missed=0 WHERE source='avito'", (old_ts,))
+        c.commit()
+        self.assertEqual(counts("avito")["total"], 200)
+
+        # 2) Здоровый прогон после 15.4 дн. паузы (сценарий #252): из 200 старых пропало 84 (42% <= 65%),
+        # пришло 66 новых -> собрано 182 >= 0.70 * 200 (140) -> прогон признаётся done и проверяет снятие!
+        new_66 = listings("avito", 66, seed=707)
+        for i, r in enumerate(new_66):
+            r["source_id"] = str(92_000_000 + i)
+        healthy_feed = self.rows[:116] + new_66
+        verified_ok = []
+        run("avito", avito(
+            lambda p: avito_page(healthy_feed[(p - 1) * 50: p * 50], len(healthy_feed)),
+            verify=lambda r: (verified_ok.append(r["source_id"]), ("removed", "закрыто", None))[1],
+        ))
+        self.assertEqual(last_run()["status"], "done")
+        self.assertEqual(len(verified_ok), 20)
+        self.assertEqual(counts("avito")["removed"], 20)
+
 
 def yandex(rows, verify=None, per_page=20):
     class Y(Yandex):
