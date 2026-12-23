@@ -2154,9 +2154,8 @@ async function renderSettings() {
       <div class="db-stats" id="dbStats"></div>
       <div class="db-path" id="dbPath" title="Папка базы — её можно копировать целиком"></div>
       <div class="db-actions"><div class="btn-row">
-        <button class="btn-sec" id="btnExport" title="Сохранить всю базу (объявления, фото, избранное, историю, настройки поиска) в один .zip">${ICON.down}Экспорт…</button>
-        <button class="btn-sec" id="btnImport" title="Загрузить базу из .zip. Перед импортом текущая база сохраняется в database\\backups — список копий и восстановление из них в «Очистке данных»">${ICON.up}Импорт…</button>
-        <select id="impMode" title="«Объединить» — добавить новое и обновить более свежим; «заменить» — полностью заменить текущую базу"><option value="merge">объединить с текущей</option><option value="replace">заменить полностью</option></select>
+        <button class="btn-sec" id="btnExport" title="Сохранить текущую сессию (базу объявлений, фото, избранное, историю, границы и фильтры сессии) в один .zip">${ICON.down}Экспорт…</button>
+        <button class="btn-sec" id="btnImport" title="Открыть архив .zip с предпросмотром и выбрать: создать новую сессию, объединить с текущей или заменить текущую (с резервной копией)">${ICON.up}Импорт…</button>
       </div>
       <div class="btn-row" style="margin-top:8px">
         <button class="btn-sec" id="btnImages" title="Скачать фото, которые не загрузились (повторяется и само — после сбора и при запуске)">${ICON.img}Догрузить фото</button>
@@ -2543,18 +2542,138 @@ async function doImport() {
     path = prompt("Путь к архиву базы (.zip)");
     if (!path) return;
   }
-  const mode = $("#impMode").value;
-  if (mode === "replace" && !confirm("Заменить текущую базу содержимым архива? Текущая база будет сохранена в database\\backups.")) return;
-  toast("ok", "Импорт…", "Это может занять до минуты");
+  let info;
   try {
-    const r = await post("/api/db/import", { path, mode });
-    toast("ok", "Импорт завершён", `Добавлено ${r.added}, обновлено ${r.updated}, фото ${r.images}. Копия прежней базы: ${fileName(r.backup)}`);
-    await loadSettings();
-    await loadData();
-    renderSettings();
+    info = await post("/api/db/import/preview", { path });
   } catch (e) {
-    toast("warn", "Импорт не удался", e.message);
+    return toast("warn", "Не удалось открыть архив", e.message);
   }
+  openDbImportPreviewModal(path, info);
+}
+
+function openDbImportPreviewModal(path, info) {
+  const s = info.session || {};
+  const act = info.active_session || {};
+  const rec = info.recommended_mode || "merge";
+  const sessLabel = s.name || s.region_summary || "Старый архив без имени сессии";
+  const actName = act.name || "текущая сессия";
+  const badges = [];
+  if (info.matches_active) {
+    badges.push(`<span class="db-imp-badge ok">Совпадает с текущей сессией</span>`);
+  } else if (s.id || s.name) {
+    badges.push(`<span class="db-imp-badge info">Другая сессия</span>`);
+  } else {
+    badges.push(`<span class="db-imp-badge muted">Старый формат без метаданных сессии</span>`);
+  }
+  if (!info.matches_active && info.existing_by_id) {
+    badges.push(`<span class="db-imp-badge warn">ID уже есть в «${esc(info.existing_by_id.name)}»</span>`);
+  } else if (!info.matches_active && info.existing_by_name) {
+    badges.push(`<span class="db-imp-badge warn">Имя занято сессией «${esc(info.existing_by_name.name)}»</span>`);
+  }
+  const metaParts = [
+    s.region_summary ? `Регион: <b>${esc(s.region_summary)}</b>` : "",
+    info.exported_at ? `Экспорт: ${esc(dtt(info.exported_at))}` : "",
+    info.size_mb != null ? `${esc(mbs(info.size_mb))}` : "",
+  ].filter(Boolean).join(" · ");
+
+  $("#modalBody").innerHTML = `<div class="db-imp-win" id="dbImpModal">
+    <h3>Импорт архива базы (.zip)</h3>
+    <div class="db-imp-summary">
+      <div class="db-imp-title-row"><b>${esc(sessLabel)}</b>${badges.join("")}</div>
+      ${metaParts ? `<div class="meta">${metaParts}</div>` : ""}
+      <div class="db-imp-stats">
+        <span>объявлений <b>${fmt(info.listings || 0)}</b></span>
+        <span>объектов <b>${fmt(info.objects || 0)}</b></span>
+        <span>♥ <b>${fmt(info.likes || 0)}</b></span>
+        <span>фото <b>${fmt(info.images || 0)}</b></span>
+      </div>
+      <div class="db-imp-file meta" title="${esc(path)}">${esc(fileName(path))}</div>
+    </div>
+    <div class="db-imp-opts">
+      <label class="db-imp-opt${rec === "new_session" ? " is-selected" : ""}" data-opt="new_session">
+        <input type="radio" name="dbImpMode" value="new_session"${rec === "new_session" ? " checked" : ""}>
+        <div class="db-imp-opt-body">
+          <b>Создать новую сессию</b>
+          <p>Создаст новую сессию со всеми границами, фильтрами и настройками из архива; текущая сессия не изменится.</p>
+          <div class="db-imp-name-row">
+            <span>Название:</span>
+            <input type="text" id="dbImpNewName" value="${esc(info.suggested_new_name || "")}" placeholder="Название новой сессии" autocomplete="off">
+          </div>
+        </div>
+      </label>
+      <label class="db-imp-opt${rec === "merge" ? " is-selected" : ""}" data-opt="merge">
+        <input type="radio" name="dbImpMode" value="merge"${rec === "merge" ? " checked" : ""}>
+        <div class="db-imp-opt-body">
+          <b>Объединить с текущей сессией («${esc(actName)}»)</b>
+          <p>Настройки и границы текущей сессии сохранятся; новые объявления добавятся, дубли и история объединятся, зоны пересчитаются по текущим границам; перед слиянием создастся резервная копия.</p>
+        </div>
+      </label>
+      <label class="db-imp-opt danger${rec === "replace" ? " is-selected" : ""}" data-opt="replace">
+        <input type="radio" name="dbImpMode" value="replace"${rec === "replace" ? " checked" : ""}>
+        <div class="db-imp-opt-body">
+          <b>Заменить текущую сессию целиком</b>
+          <p>Полностью заменит базу, фото и параметры поиска текущей сессии содержимым архива. Прежняя база сохранится в database\\backups.</p>
+        </div>
+      </label>
+    </div>
+    <div class="confirm-acts">
+      <button type="button" class="btn-sec" data-c="cancel">Отмена</button>
+      <button type="button" class="btn-pri" id="btnDbImpGo">Импортировать</button>
+    </div>
+  </div>`;
+  $("#modal").classList.remove("hidden");
+
+  const nameInp = $("#dbImpNewName");
+  const goBtn = $("#btnDbImpGo");
+  const curMode = () => ($('#dbImpModal input[name="dbImpMode"]:checked') || {}).value || rec;
+  const syncUi = () => {
+    const m = curMode();
+    $$("#dbImpModal .db-imp-opt").forEach(el => el.classList.toggle("is-selected", el.dataset.opt === m));
+    goBtn.classList.toggle("danger", m === "replace");
+    goBtn.disabled = m === "new_session" && !(nameInp.value || "").trim();
+  };
+  $$('#dbImpModal input[name="dbImpMode"]').forEach(r => { r.onchange = syncUi; });
+  nameInp.addEventListener("focus", () => {
+    const rad = $('#dbImpModal input[name="dbImpMode"][value="new_session"]');
+    if (rad && !rad.checked) { rad.checked = true; syncUi(); }
+  });
+  nameInp.addEventListener("input", syncUi);
+  $('#dbImpModal [data-c="cancel"]').onclick = closeModal;
+  syncUi();
+
+  goBtn.onclick = async () => {
+    const mode = curMode();
+    const newName = (nameInp.value || "").trim();
+    if (mode === "new_session" && !newName) {
+      nameInp.focus();
+      return;
+    }
+    goBtn.disabled = true;
+    goBtn.textContent = "Импортирую…";
+    try {
+      const payload = { path, mode, switch: true };
+      if (mode === "new_session") payload.new_session_name = newName;
+      const r = await post("/api/db/import", payload);
+      closeModal();
+      if (r.mode === "new_session") {
+        if (r.sessions) SESSIONS = r.sessions;
+        await afterSessionChanged();
+        setView("dashboard");
+        toast("ok", "Сессия импортирована", `«${r.session?.name || newName}»: объявлений ${fmt(r.added || 0)}, объектов ${fmt(r.objects || 0)}, фото ${fmt(r.images || 0)}`);
+      } else {
+        await loadSettings();
+        await loadSessions();
+        recenterMaps(SETTINGS);
+        await loadData();
+        renderSettings();
+        toast("ok", "Импорт завершён", `Добавлено ${r.added}, обновлено ${r.updated}, фото ${r.images}. Копия прежней базы: ${fileName(r.backup)}`);
+      }
+    } catch (e) {
+      toast("warn", "Импорт не удался", e.message);
+      goBtn.textContent = "Импортировать";
+      syncUi();
+    }
+  };
 }
 
 async function saveSettings() {

@@ -2,6 +2,7 @@
 import json
 import os
 import urllib.parse
+import zipfile
 from pathlib import Path
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
@@ -406,15 +407,40 @@ def db_export(body: dict = Body(default={})):
     return {"path": path}
 
 
+@app.post("/api/db/import/preview")
+def db_import_preview(body: dict = Body(...)):
+    path = (body or {}).get("path")
+    if not path:
+        raise HTTPException(400, "Укажите путь к архиву .zip")
+    try:
+        return transfer.inspect_zip(path)
+    except (ValueError, KeyError, OSError, zipfile.BadZipFile) as e:
+        raise HTTPException(400, str(e))
+
+
 @app.post("/api/db/import")
 def db_import(body: dict = Body(...)):
     if manager.any_running():
         raise HTTPException(409, "Сначала дождитесь окончания или остановите сбор данных")
+    b = body if isinstance(body, dict) else {}
+    mode = str(b.get("mode") or "merge")
+    new_session_name = b.get("new_session_name")
+    switch = bool(b.get("switch", True))
     try:
-        res = transfer.import_zip(body["path"], body.get("mode", "merge"))
-    except (ValueError, KeyError, OSError) as e:
+        res = transfer.import_zip(
+            b["path"],
+            mode=mode,
+            new_session_name=new_session_name,
+            switch=switch,
+        )
+    except (ValueError, KeyError, OSError, zipfile.BadZipFile) as e:
         raise HTTPException(400, str(e))
-    manager.log("db", f"импорт базы ({res['mode']}): добавлено {res['added']}, обновлено {res['updated']}, фото {res['images']}")
+    if res.get("mode") == "new_session":
+        s_info = res.get("session") or {}
+        manager.log("db", f"импорт в новую сессию «{s_info.get('name') or ''}»: объявлений {res['added']}, фото {res['images']}")
+        res["sessions"] = sessions.manager.list_sessions()
+    else:
+        manager.log("db", f"импорт базы ({res['mode']}): добавлено {res['added']}, обновлено {res['updated']}, фото {res['images']}")
     return res
 
 

@@ -40,7 +40,7 @@ log = logging.getLogger("realtywatch")
 
 GITHUB_REPO = "Siesge/RealtyWatch"
 RELEASES_LATEST_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-CURRENT_APP_VERSION = "1.9.4"
+CURRENT_APP_VERSION = "1.9.5"
 USER_AGENT = f"RealtyWatch-Updater/{CURRENT_APP_VERSION} (+https://github.com/Siesge/RealtyWatch)"
 
 INTERVAL_SECONDS = {
