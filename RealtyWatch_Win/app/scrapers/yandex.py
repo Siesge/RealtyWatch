@@ -75,6 +75,18 @@ class Yandex(Scraper):
             or "OffersSerp" in html
         )
 
+    def _normalized_bbox(self):
+        raw = self.site.get("bbox")
+        if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+            return None
+        try:
+            min_lat, max_lat, min_lon, max_lon = [float(x) for x in raw]
+        except (TypeError, ValueError):
+            return None
+        if not (min_lat < max_lat and min_lon < max_lon):
+            return None
+        return (min_lat, max_lat, min_lon, max_lon)
+
     def _page_url(self, index, price_min=None, price_max=None, category="flat"):
         f = self.cfg["filters"]
         lo = f.get("price_min") if price_min is None else price_min
@@ -96,6 +108,14 @@ class Yandex(Scraper):
                 p.append(("lotAreaMax", f["plot_area_max"]))
         if category == "flat" and f.get("rooms"):
             p += [("roomsTotal", r) for r in f["rooms"]]
+        bb = self._normalized_bbox()
+        if bb is not None:
+            p += [
+                ("leftLongitude", f"{bb[2]:.6f}"),
+                ("rightLongitude", f"{bb[3]:.6f}"),
+                ("bottomLatitude", f"{bb[0]:.6f}"),
+                ("topLatitude", f"{bb[1]:.6f}"),
+            ]
         # Сортировка по дате обязательна: в выдаче «по релевантности» платные объявления повторяются
         # на каждой странице (одно и то же до 14 раз) и вытесняют ~15% обычных — они терялись и считались снятыми
         p.append(("sort", "DATE_DESC"))

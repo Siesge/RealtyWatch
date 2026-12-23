@@ -333,11 +333,16 @@ class TestRegionsAndZones(support.Case):
         self.assertFalse(res["sites"]["avito"]["strict_prefix"])
         self.assertTrue(res["region"]["filter_outside_c"])
         self.assertEqual(res["sites"]["cian"]["host"], "krym.cian.ru")
-        self.assertEqual(res["sites"]["cian"]["region"], 4591)
+        self.assertEqual(res["sites"]["cian"]["region"], 181462)
         self.assertNotIn("regions", res["sites"]["cian"])
+        self.assertIsInstance(res["sites"]["cian"].get("bbox"), list)
+        self.assertEqual(len(res["sites"]["cian"]["bbox"]), 4)
+        self.assertIsInstance(res["sites"]["yandex"].get("bbox"), list)
+        self.assertEqual(len(res["sites"]["yandex"]["bbox"]), 4)
         self.assertIn("/respublika_krym/", res["sites"]["avito"]["search_url"])
         self.assertEqual(res["sites"]["yandex"]["region_path"], "krym")
         self.assertIn("summary", res["resolution"])
+        self.assertTrue(any("Авито" in w for w in res["resolution"].get("warnings", [])))
 
     def test_resolve_from_map_disjoint_touched_zone_and_slugs(self):
         from app import geo_catalog
@@ -359,6 +364,8 @@ class TestRegionsAndZones(support.Case):
         self.assertEqual(res["matched_cities"], ["Воронеж"])
         self.assertEqual(res["sites"]["cian"]["region"], 4713)
         self.assertEqual(res["sites"]["cian"]["host"], "voronezh.cian.ru")
+        self.assertIsNone(res["sites"]["cian"].get("bbox"))
+        self.assertIsNone(res["sites"]["yandex"].get("bbox"))
         self.assertIn("/voronezh/", res["sites"]["avito"]["search_url"])
         self.assertEqual(res["sites"]["yandex"]["region_path"], "voronezh")
         self.assertEqual(sorted(res["adjusted_zones"]), ["B", "C"])
@@ -377,6 +384,8 @@ class TestRegionsAndZones(support.Case):
         self.assertEqual(res_y["matched_cities"], ["Ялта"])
         self.assertEqual(res_y["sites"]["cian"]["region"], 184739)
         self.assertEqual(res_y["sites"]["yandex"]["region_path"], "yalta")
+        self.assertIsNone(res_y["sites"]["cian"].get("bbox"))
+        self.assertIsNone(res_y["sites"]["yandex"].get("bbox"))
 
         # Удалённая точка в Тверской области (вне городов каталога) -> уровень субъекта РФ
         regions._reverse_osm = lambda lat, lon: {"address": {"state": "Тверская область"}}
@@ -385,7 +394,7 @@ class TestRegionsAndZones(support.Case):
             "zone_b": {"mode": "circle", "center": [57.50, 36.50], "radius_m": 15000, "polygon": None},
             "zone_c": {"mode": "circle", "center": [57.50, 36.50], "radius_m": 40000, "polygon": None},
         })
-        self.assertEqual(res_tv["sites"]["cian"]["region"], 4617)
+        self.assertEqual(res_tv["sites"]["cian"]["region"], 4619)
         self.assertEqual(res_tv["sites"]["cian"]["host"], "tver.cian.ru")
         self.assertIn("/tverskaya_oblast/", res_tv["sites"]["avito"]["search_url"])
         self.assertFalse(res_tv["sites"]["avito"]["strict_prefix"])
@@ -440,7 +449,7 @@ class TestRegionsAndZones(support.Case):
                 "price_max": None,
             },
             "sites": {
-                "cian": {"region": 175657, "host": "krym.cian.ru", "regions": None},
+                "cian": {"region": 184734, "host": "krym.cian.ru", "regions": None},
                 "avito": {"search_url": "https://www.avito.ru/simferopol/kvartiry/prodam", "strict_prefix": False},
                 "yandex": {"region_path": "simferopol", "city_rgid": ""},
             },
@@ -465,6 +474,114 @@ class TestRegionsAndZones(support.Case):
 
         active_sess = next(s for s in res["sessions"]["sessions"] if s["active"])
         self.assertEqual(active_sess["name"], "Симферополь и пригороды")
+
+    def test_geo_catalog_cian_ids_integrity(self):
+        from app import geo_catalog
+
+        seen = {}
+        for skey, subj in geo_catalog.FEDERAL_SUBJECTS.items():
+            rid = subj.get("cian_region")
+            if rid is not None:
+                self.assertNotIn(rid, seen, f"дубль cian_region={rid} у {seen.get(rid)} и {skey}")
+                seen[rid] = skey
+
+        self.assertEqual(geo_catalog.FEDERAL_SUBJECTS["krym"]["cian_region"], 181462)
+        self.assertNotEqual(geo_catalog.FEDERAL_SUBJECTS["krym"]["cian_region"], 4591)
+        self.assertEqual(geo_catalog.FEDERAL_SUBJECTS["mariel"]["cian_region"], 4591)
+        self.assertEqual(geo_catalog.FEDERAL_SUBJECTS["sevastopol"]["cian_region"], 184723)
+        self.assertEqual(geo_catalog.get_entry("krym-region")["sites"]["cian"]["region"], 181462)
+
+        expected_crimea = {
+            "yalta": 184739,
+            "simferopol": 184734,
+            "saki": 184733,
+            "sevastopol": 184723,
+            "alushta": 184725,
+            "evpatoria": 184730,
+            "feodosia": 184737,
+            "kerch": 184731,
+            "bakhchisaray": 184727,
+            "sudak": 184736,
+            "dzhankoy": 184729,
+            "krym-region": 181462,
+        }
+        for cid, exp_rid in expected_crimea.items():
+            self.assertEqual(geo_catalog.get_entry(cid)["sites"]["cian"]["region"], exp_rid, cid)
+
+        for p in regions.CITY_PRESETS:
+            entry = geo_catalog.get_entry(p["id"])
+            self.assertIsNotNone(entry, f"нет записи каталога для пресета {p['id']}")
+            self.assertEqual(
+                p["sites"]["cian"]["region"],
+                entry["sites"]["cian"]["region"],
+                f"рассинхрон CITY_PRESETS и geo_catalog для {p['id']}",
+            )
+
+    def test_resolve_from_map_small_polygon_buffered_bbox_no_clipping(self):
+        orig_rev = regions._reverse_osm
+        self.addCleanup(setattr, regions, "_reverse_osm", orig_rev)
+        calls = []
+
+        def fake_rev(lat, lon):
+            calls.append((lat, lon))
+            county = "Сакский район" if lon < 33.64 else "Симферопольский район"
+            return {"address": {"state": "Республика Крым", "county": county}}
+
+        regions._reverse_osm = fake_rev
+
+        poly = [
+            [45.005108, 33.588638],
+            [44.991027, 33.693009],
+            [44.951193, 33.693695],
+            [44.941959, 33.599625],
+        ]
+        res = server.resolve_region_from_map({
+            "zone_a": {"label": "A", "short_label": "A", "mode": "polygon", "center": [44.972, 33.644], "radius_m": 4000, "polygon": poly},
+            "zone_b": {"label": "B", "short_label": "B", "mode": "polygon", "center": [44.972, 33.644], "radius_m": 4500, "polygon": poly},
+            "zone_c": {"label": "C", "short_label": "C", "mode": "polygon", "center": [44.972, 33.644], "radius_m": 5000, "polygon": poly},
+        })
+        self.assertLessEqual(len(calls), 5)
+        self.assertEqual(res["sites"]["cian"]["region"], 181462)
+        self.assertIn("/respublika_krym/", res["sites"]["avito"]["search_url"])
+        self.assertFalse(res["sites"]["avito"]["strict_prefix"])
+        self.assertEqual(res["sites"]["yandex"]["region_path"], "krym")
+
+        for site_key in ("cian", "yandex"):
+            bb = res["sites"][site_key]["bbox"]
+            self.assertIsInstance(bb, list)
+            self.assertEqual(len(bb), 4)
+            min_lat, max_lat, min_lon, max_lon = bb
+            for vlat, vlon in poly:
+                self.assertGreater(geo.haversine_m(vlat, vlon, min_lat, vlon), 4500.0)
+                self.assertGreater(geo.haversine_m(vlat, vlon, max_lat, vlon), 4500.0)
+                self.assertGreater(geo.haversine_m(vlat, vlon, vlat, min_lon), 4500.0)
+                self.assertGreater(geo.haversine_m(vlat, vlon, vlat, max_lon), 4500.0)
+
+        self.assertIn("Сакский район", res["resolution"]["districts"])
+        self.assertIn("Симферопольский район", res["resolution"]["districts"])
+        self.assertTrue(any("Авито" in w for w in res["resolution"]["warnings"]))
+
+    def test_resolve_from_map_cross_subject_border_sets_multi_region(self):
+        orig_rev = regions._reverse_osm
+        self.addCleanup(setattr, regions, "_reverse_osm", orig_rev)
+
+        def fake_rev(lat, lon):
+            if lat < 44.62:
+                return {"address": {"state": "Севастополь", "county": "Балаклавский район"}}
+            return {"address": {"state": "Республика Крым", "county": "Бахчисарайский район"}}
+
+        regions._reverse_osm = fake_rev
+
+        poly = [[44.58, 33.55], [44.68, 33.55], [44.68, 33.70], [44.58, 33.70]]
+        res = server.resolve_region_from_map({
+            "zone_a": {"mode": "polygon", "center": [44.64, 33.62], "radius_m": 3000, "polygon": poly},
+            "zone_b": {"mode": "polygon", "center": [44.64, 33.62], "radius_m": 5000, "polygon": poly},
+            "zone_c": {"mode": "polygon", "center": [44.64, 33.62], "radius_m": 7000, "polygon": poly},
+        })
+        self.assertEqual(res["sites"]["cian"]["regions"], [181462, 184723])
+        self.assertIsInstance(res["sites"]["cian"]["bbox"], list)
+        self.assertTrue(any("Яндекс" in w for w in res["resolution"]["warnings"]))
+        self.assertTrue(any("Авито" in w for w in res["resolution"]["warnings"]))
 
 
 if __name__ == "__main__":

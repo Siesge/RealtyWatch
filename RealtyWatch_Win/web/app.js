@@ -3106,39 +3106,68 @@ function _renderSitesSummary(prefix, text, kind = "") {
   el.className = `sites-auto-status${kind ? ` ${kind}` : ""}`;
 }
 
+function _renderSitesWarnings(prefix, warnings) {
+  const el = $(`#${prefix}SitesAutoWarnings`);
+  if (!el) return;
+  const list = Array.isArray(warnings) ? warnings.map(w => String(w || "").trim()).filter(Boolean) : [];
+  if (!list.length) {
+    el.innerHTML = "";
+    el.classList.add("hidden");
+    return;
+  }
+  el.innerHTML = list.map(w => `<div>• ${esc(w)}</div>`).join("");
+  el.classList.remove("hidden");
+}
+
+function _parseBboxDataset(el) {
+  try {
+    const raw = JSON.parse(el?.dataset?.bbox || "null");
+    if (Array.isArray(raw) && raw.length === 4 && raw.every(n => Number.isFinite(Number(n)))) {
+      return raw.map(Number);
+    }
+  } catch {}
+  return null;
+}
+
 function _formatSitesSummaryFromRes(res) {
   if (res?.resolution?.summary) return res.resolution.summary;
   const reg = res?.region || {};
   const s = res?.sites || {};
   const c = s.cian || {};
   const cReg = Array.isArray(c.regions) && c.regions.length ? `[${c.regions.join(", ")}]` : (c.region ?? "");
+  const cBox = Array.isArray(c.bbox) && c.bbox.length === 4 ? ", bbox" : "";
   const aUrl = String((s.avito || {}).search_url || "");
   const aSlug = aUrl.includes("avito.ru/") ? aUrl.split("avito.ru/")[1].split("/")[0] : aUrl;
-  const aMode = s.avito?.strict_prefix !== false ? "строго город" : "регион/область";
-  const yPath = String((s.yandex || {}).region_path || "");
+  const aMode = s.avito?.strict_prefix !== false ? "строго город" : "регион, фильтр по C";
+  const y = s.yandex || {};
+  const yPath = String(y.region_path || "");
+  const yBox = Array.isArray(y.bbox) && y.bbox.length === 4 ? " (bbox)" : "";
   const subj = res?.resolution?.subject || res?.subject || "";
   const dn = reg.display_name || "Выбранная зона";
   const loc = subj && !dn.toLowerCase().includes(subj.toLowerCase()) ? `${dn} (${subj})` : dn;
-  return `✓ ${loc} · ЦИАН ${c.host || "www.cian.ru"} (${cReg}) · Авито ${aSlug} (${aMode}) · Яндекс ${yPath}`;
+  return `✓ ${loc} · ЦИАН ${c.host || "www.cian.ru"} (${cReg}${cBox}) · Авито ${aSlug} (${aMode}) · Яндекс ${yPath}${yBox}`;
 }
 
 function _wizSitesHtml(prefix, s) {
+  const cBox = Array.isArray(s?.cian?.bbox) && s.cian.bbox.length === 4 ? s.cian.bbox : null;
+  const yBox = Array.isArray(s?.yandex?.bbox) && s.yandex.bbox.length === 4 ? s.yandex.bbox : null;
   return `<div class="wiz-sec"><h4>Источники объявлений (ЦИАН, Авито, Яндекс)</h4>
     <p class="meta" style="margin-bottom:8px">Адреса ЦИАН, Авито и Яндекс Недвижимости подбираются автоматически по кругам и полигонам с шага 1. Настраивать вручную ничего не требуется — но при желании можно скорректировать значения или вставить ссылку поиска с сайта.</p>
     <div class="wiz-auto-bar">
       <button type="button" class="btn-pri sm" id="${prefix}AutoDetectSitesBtn">🔍 Автоопределить по зонам</button>
       <span class="sites-auto-status" id="${prefix}SitesAutoStatus">При переходе сюда источники определяются автоматически по зонам шага 1.</span>
     </div>
+    <div class="sites-auto-warnings hidden" id="${prefix}SitesAutoWarnings"></div>
     <div class="wiz-col" style="gap:8px">
       <label><span>ЦИАН (region / host)</span>
-        <div class="url-parse-row"><input type="number" id="${prefix}CianReg" value="${s?.cian?.region ?? ""}" data-regions="${esc(JSON.stringify(Array.isArray(s?.cian?.regions) ? s.cian.regions : []))}"><input type="text" id="${prefix}CianHost" value="${esc(s?.cian?.host || "www.cian.ru")}"></div>
+        <div class="url-parse-row"><input type="number" id="${prefix}CianReg" value="${s?.cian?.region ?? ""}" data-regions="${esc(JSON.stringify(Array.isArray(s?.cian?.regions) ? s.cian.regions : []))}" data-bbox="${esc(JSON.stringify(cBox))}"><input type="text" id="${prefix}CianHost" value="${esc(s?.cian?.host || "www.cian.ru")}"></div>
         <div class="url-parse-row"><input type="text" id="${prefix}CianUrlIn" data-url-helper="1" placeholder="Вставьте ссылку поиска ЦИАН для авторазбора"><button type="button" class="btn-sec sm" data-wparse="cian">Разобрать</button></div>
       </label>
       <label><span>Авито (URL поиска)</span>
         <div class="url-parse-row"><input type="text" id="${prefix}AvitoUrl" value="${esc(s?.avito?.search_url || "")}"><label style="display:flex;align-items:center;gap:4px;font-size:11px;white-space:nowrap"><input type="checkbox" id="${prefix}AvitoStrict" ${s?.avito?.strict_prefix !== false ? "checked" : ""}>строгий город</label><button type="button" class="btn-sec sm" data-wparse="avito">Разобрать</button></div>
       </label>
       <label><span>Яндекс (region_path / city_rgid)</span>
-        <div class="url-parse-row"><input type="text" id="${prefix}YandexPath" value="${esc(s?.yandex?.region_path || "")}"><input type="text" id="${prefix}YandexRgid" value="${esc(s?.yandex?.city_rgid || "")}" placeholder="rgid (необязат.)"></div>
+        <div class="url-parse-row"><input type="text" id="${prefix}YandexPath" value="${esc(s?.yandex?.region_path || "")}" data-bbox="${esc(JSON.stringify(yBox))}"><input type="text" id="${prefix}YandexRgid" value="${esc(s?.yandex?.city_rgid || "")}" placeholder="rgid (необязат.)"></div>
         <div class="url-parse-row"><input type="text" id="${prefix}YandexUrlIn" data-url-helper="1" placeholder="Вставьте ссылку поиска Яндекс Недвижимости"><button type="button" class="btn-sec sm" data-wparse="yandex">Разобрать</button></div>
       </label>
     </div>
@@ -3151,9 +3180,9 @@ function _bindWizSiteParse(root, prefix, onManual) {
     const rawUrl = site === "cian" ? $(`#${prefix}CianUrlIn`)?.value : site === "avito" ? $(`#${prefix}AvitoUrl`)?.value : $(`#${prefix}YandexUrlIn`)?.value;
     try {
       const r = await post("/api/regions/parse-url", { site, url: rawUrl });
-      if (site === "cian") { $(`#${prefix}CianReg`).value = r.region; $(`#${prefix}CianReg`).dataset.regions = "[]"; $(`#${prefix}CianHost`).value = r.host; }
+      if (site === "cian") { $(`#${prefix}CianReg`).value = r.region; $(`#${prefix}CianReg`).dataset.regions = "[]"; $(`#${prefix}CianReg`).dataset.bbox = "null"; $(`#${prefix}CianHost`).value = r.host; }
       if (site === "avito") { $(`#${prefix}AvitoUrl`).value = r.search_url; $(`#${prefix}AvitoStrict`).checked = !!r.strict_prefix; }
-      if (site === "yandex") { $(`#${prefix}YandexPath`).value = r.region_path; if (r.city_rgid) $(`#${prefix}YandexRgid`).value = r.city_rgid; }
+      if (site === "yandex") { $(`#${prefix}YandexPath`).value = r.region_path; $(`#${prefix}YandexPath`).dataset.bbox = "null"; if (r.city_rgid) $(`#${prefix}YandexRgid`).value = r.city_rgid; }
       if (typeof onManual === "function") onManual();
       toast("ok", "Ссылка разобрана", "Параметры источника подставлены");
     } catch (e) { toast("warn", "Не удалось разобрать ссылку", e.message); }
@@ -3166,14 +3195,17 @@ function _readWizSites(prefix) {
     const raw = JSON.parse($(`#${prefix}CianReg`)?.dataset?.regions || "[]");
     if (Array.isArray(raw)) regions = raw.map(Number).filter(n => Number.isFinite(n) && n > 0);
   } catch {}
+  const cianBbox = _parseBboxDataset($(`#${prefix}CianReg`));
+  const yandexBbox = _parseBboxDataset($(`#${prefix}YandexPath`));
   return {
     cian: {
       region: parseInt($(`#${prefix}CianReg`)?.value, 10) || undefined,
       regions: regions.length ? regions : null,
+      bbox: cianBbox,
       host: ($(`#${prefix}CianHost`)?.value || "").trim() || "www.cian.ru",
     },
     avito: { search_url: ($(`#${prefix}AvitoUrl`)?.value || "").trim(), strict_prefix: !!$(`#${prefix}AvitoStrict`)?.checked },
-    yandex: { region_path: ($(`#${prefix}YandexPath`)?.value || "").trim(), city_rgid: ($(`#${prefix}YandexRgid`)?.value || "").trim() },
+    yandex: { region_path: ($(`#${prefix}YandexPath`)?.value || "").trim(), city_rgid: ($(`#${prefix}YandexRgid`)?.value || "").trim(), bbox: yandexBbox },
   };
 }
 
@@ -3184,6 +3216,7 @@ function _applyResolvedToWiz(prefix, resolved) {
     if ($(`#${prefix}CianReg`)) {
       $(`#${prefix}CianReg`).value = s.cian.region ?? "";
       $(`#${prefix}CianReg`).dataset.regions = JSON.stringify(Array.isArray(s.cian.regions) ? s.cian.regions : []);
+      $(`#${prefix}CianReg`).dataset.bbox = JSON.stringify(Array.isArray(s.cian.bbox) && s.cian.bbox.length === 4 ? s.cian.bbox : null);
     }
     if ($(`#${prefix}CianHost`)) $(`#${prefix}CianHost`).value = s.cian.host || "www.cian.ru";
   }
@@ -3192,9 +3225,13 @@ function _applyResolvedToWiz(prefix, resolved) {
     if ($(`#${prefix}AvitoStrict`)) $(`#${prefix}AvitoStrict`).checked = s.avito.strict_prefix !== false;
   }
   if (s.yandex) {
-    if ($(`#${prefix}YandexPath`)) $(`#${prefix}YandexPath`).value = s.yandex.region_path || "";
+    if ($(`#${prefix}YandexPath`)) {
+      $(`#${prefix}YandexPath`).value = s.yandex.region_path || "";
+      $(`#${prefix}YandexPath`).dataset.bbox = JSON.stringify(Array.isArray(s.yandex.bbox) && s.yandex.bbox.length === 4 ? s.yandex.bbox : null);
+    }
     if ($(`#${prefix}YandexRgid`)) $(`#${prefix}YandexRgid`).value = s.yandex.city_rgid || "";
   }
+  _renderSitesWarnings(prefix, resolved.resolution?.warnings || []);
 }
 
 let _ACTIVE_MZE = null;
@@ -3230,14 +3267,14 @@ async function openNewSessionModal() {
     zone_c: { label: "Пригороды", short_label: "Пригород", mode: "circle", source: "fallback", center: [44.9521, 34.1024], radius_m: 22000, polygon: null },
   };
   let curSites = {
-    cian: { region: 175657, host: "krym.cian.ru" },
+    cian: { region: 184734, host: "krym.cian.ru" },
     avito: { search_url: "https://www.avito.ru/simferopol/kvartiry/prodam", strict_prefix: true },
     yandex: { region_path: "simferopol", city_rgid: "" },
   };
   let defFilters = { property_types: ["flat"], rooms: [1, 2, 3], area_min: 40, area_max: null, plot_area_min: null, plot_area_max: null, price_min: null, price_max: null, renovation: "exclude_none", exclude_encumbrance: true, exclude_share: true, exclude_auction: true };
   let activeTab = "geo", activeZone = "A", initName = "", initCat = "";
   let initTouched = [];
-  let sitesSyncedSig = "", sitesManuallyEdited = false, sitesVisitedOnce = false, sitesAutoBusy = false, sitesSummaryTxt = "";
+  let sitesSyncedSig = "", sitesManuallyEdited = false, sitesVisitedOnce = false, sitesAutoBusy = false, sitesSummaryTxt = "", sitesWarnings = [];
   const draft = _loadNewSessDraft();
   if (draft) {
     curRegion = draft.region;
@@ -3250,6 +3287,7 @@ async function openNewSessionModal() {
     sitesManuallyEdited = !!draft.sitesManuallyEdited;
     sitesVisitedOnce = !!draft.sitesVisitedOnce;
     sitesSummaryTxt = String(draft.sitesSummaryTxt || "");
+    sitesWarnings = Array.isArray(draft.sitesWarnings) ? draft.sitesWarnings : [];
     initName = draft.name ?? (curRegion.display_name || "Симферополь");
     initCat = draft.catQuery ?? "";
   } else {
@@ -3315,6 +3353,7 @@ async function openNewSessionModal() {
       sitesManuallyEdited,
       sitesVisitedOnce,
       sitesSummaryTxt,
+      sitesWarnings,
       region: {
         ...curRegion,
         filter_outside_c: !!$("#nsFilterOutC")?.checked,
@@ -3331,6 +3370,7 @@ async function openNewSessionModal() {
   _ACTIVE_MODAL_BEFORE_CLOSE = saveDraft;
   draftReady = true;
   if (sitesSummaryTxt) _renderSitesSummary("ns", sitesSummaryTxt, sitesManuallyEdited ? "manual" : "ok");
+  if (sitesWarnings.length) _renderSitesWarnings("ns", sitesWarnings);
 
   const markSitesManual = () => {
     if (applyingSites) return;
@@ -3395,7 +3435,9 @@ async function openNewSessionModal() {
       sitesManuallyEdited = false;
       sitesVisitedOnce = true;
       sitesSummaryTxt = _formatSitesSummaryFromRes(res);
+      sitesWarnings = Array.isArray(res.resolution?.warnings) ? res.resolution.warnings : [];
       _renderSitesSummary("ns", sitesSummaryTxt, "ok");
+      _renderSitesWarnings("ns", sitesWarnings);
       $("#nsStatus").innerHTML = `Подобрано по карте: <b>${esc(res.region.display_name)}</b>${res.resolution?.subject ? ` (${esc(res.resolution.subject)})` : ""}`;
       saveDraft();
       if (!silent) toast("ok", "Источники подобраны", res.region.display_name);

@@ -3,11 +3,12 @@ import json
 import math
 import re
 import sqlite3
+import statistics
 import time
 from datetime import datetime
 from urllib.parse import urlencode
 
-from .. import db, net, rules
+from .. import db, geo, net, rules
 from ..net import Blocked, IpBanned
 from .base import Scraper, to_float, to_int, ts_to_iso
 
@@ -185,6 +186,7 @@ class Cian(Scraper):
         super().__init__(*a, **kw)
         self._api_blocked = False
         self._known_extra_ids = set()
+        self._active_region = None
 
     def is_blocked(self, html, url):
         u = (url or "").lower()
@@ -208,23 +210,58 @@ class Cian(Scraper):
             return True
         return "/sale/" in (url or "") and ("Страница не найдена" in html or "Объявление удалено" in html)
 
+    def _normalized_bbox(self):
+        raw = self.site.get("bbox")
+        if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+            return None
+        try:
+            min_lat, max_lat, min_lon, max_lon = [float(x) for x in raw]
+        except (TypeError, ValueError):
+            return None
+        if not (min_lat < max_lat and min_lon < max_lon):
+            return None
+        return (min_lat, max_lat, min_lon, max_lon)
+
     def _regions_list(self):
+        regs = []
         raw = self.site.get("regions")
         if isinstance(raw, list) and raw:
-            return [int(x) for x in raw if str(x).isdigit()]
-        return [int(self.site["region"])]
+            for x in raw:
+                if x is not None and str(x).strip().isdigit() and int(x) > 0:
+                    regs.append(int(x))
+        if not regs:
+            r = self.site.get("region")
+            if r is not None and str(r).strip().isdigit() and int(r) > 0:
+                regs.append(int(r))
+        if not regs:
+            raise ValueError(
+                "ЦИАН: не задан region (ID региона) в настройках сессии — "
+                "откройте «Управление сессией → 3. Источники» и нажмите «Автоопределить по зонам»."
+            )
+        return list(dict.fromkeys(regs))
 
-    def _json_query(self, page, repair=None, kind="flat", object_types=None):
+    def _effective_regions(self, region_id=None):
+        if region_id is not None:
+            return [int(region_id)]
+        if self._active_region is not None:
+            return [int(self._active_region)]
+        return self._regions_list()
+
+    def _json_query(self, page, repair=None, kind="flat", object_types=None, region_id=None):
         f = self.cfg["filters"]
+        regs = self._effective_regions(region_id)
+        bb = self._normalized_bbox()
         if kind == "suburban":
             q = {
                 "_type": "suburbansale",
                 "engine_version": {"type": "term", "value": 2},
-                "region": {"type": "terms", "value": self._regions_list()},
+                "region": {"type": "terms", "value": regs},
                 "currency": {"type": "term", "value": 2},
                 "page": {"type": "term", "value": page},
                 "sort": {"type": "term", "value": SORT},
             }
+            if bb is not None:
+                q["bbox"] = {"type": "term", "value": [[round(bb[2], 6), round(bb[0], 6)], [round(bb[3], 6), round(bb[1], 6)]]}
             if object_types:
                 q["object_type"] = {"type": "terms", "value": list(object_types)}
             pr_rng = {}
@@ -254,11 +291,13 @@ class Cian(Scraper):
         q = {
             "_type": "flatsale",
             "engine_version": {"type": "term", "value": 2},
-            "region": {"type": "terms", "value": self._regions_list()},
+            "region": {"type": "terms", "value": regs},
             "currency": {"type": "term", "value": 2},
             "page": {"type": "term", "value": page},
             "sort": {"type": "term", "value": SORT},
         }
+        if bb is not None:
+            q["bbox"] = {"type": "term", "value": [[round(bb[2], 6), round(bb[0], 6)], [round(bb[3], 6), round(bb[1], 6)]]}
         pr_rng = {}
         if f.get("price_min") is not None:
             pr_rng["gte"] = f["price_min"]
@@ -288,10 +327,14 @@ class Cian(Scraper):
             return host
         return "krym.cian.ru" if self.site.get("region") == 184739 else "www.cian.ru"
 
-    def _page_url(self, page, repair=None, kind="flat", object_types=None):
+    def _page_url(self, page, repair=None, kind="flat", object_types=None, region_id=None):
         f = self.cfg["filters"]
+        regs = self._effective_regions(region_id)
+        bb = self._normalized_bbox()
         if kind == "suburban":
-            p = [("deal_type", "sale"), ("engine_version", 2), ("offer_type", "suburban"), ("region", self._regions_list()[0])]
+            p = [("deal_type", "sale"), ("engine_version", 2), ("offer_type", "suburban"), *[("region", r) for r in regs]]
+            if bb is not None:
+                p.append(("bbox", f"{bb[0]:.6f},{bb[2]:.6f},{bb[1]:.6f},{bb[3]:.6f}"))
             for idx, ot in enumerate(object_types or []):
                 p.append((f"object_type[{idx}]", ot))
             if f.get("price_min") is not None:
@@ -312,7 +355,9 @@ class Cian(Scraper):
                 p.append(("p", page))
             return f"https://{self._page_host()}/cat.php?" + urlencode(p)
 
-        p = [("deal_type", "sale"), ("engine_version", 2), ("offer_type", "flat"), ("region", self._regions_list()[0])]
+        p = [("deal_type", "sale"), ("engine_version", 2), ("offer_type", "flat"), *[("region", r) for r in regs]]
+        if bb is not None:
+            p.append(("bbox", f"{bb[0]:.6f},{bb[2]:.6f},{bb[1]:.6f},{bb[3]:.6f}"))
         if f.get("price_min") is not None:
             p.append(("minprice", f["price_min"]))
         if f.get("price_max") is not None:
@@ -510,7 +555,52 @@ class Cian(Scraper):
         except sqlite3.Error:
             pass
 
+    def _check_geo_sanity(self, coord_samples, regs):
+        """После сбора проверяет, не ушли ли все объявления далеко от зоны поиска (признак неверного region ID)."""
+        if len(coord_samples) < 10:
+            return
+        reg = self.cfg.get("region") or {}
+        rb_c = geo.resolve_boundary(reg.get("zone_c"))
+        if rb_c and rb_c.get("mode") == "polygon" and rb_c.get("bbox"):
+            bb = rb_c["bbox"]
+            clat, clon = (bb[0] + bb[1]) / 2.0, (bb[2] + bb[3]) / 2.0
+        elif rb_c and rb_c.get("center"):
+            clat, clon = float(rb_c["center"][0]), float(rb_c["center"][1])
+        elif reg.get("center"):
+            clat, clon = float(reg["center"][0]), float(reg["center"][1])
+        elif (self.cfg.get("zone") or {}).get("center"):
+            zc = self.cfg["zone"]["center"]
+            clat, clon = float(zc[0]), float(zc[1])
+        else:
+            return
+
+        if rb_c is not None and any(geo.in_boundary(lat, lon, rb_c) for lat, lon, _ in coord_samples):
+            return
+        dists_km = [geo.haversine_m(lat, lon, clat, clon) / 1000.0 for lat, lon, _ in coord_samples]
+        med_km = statistics.median(dists_km)
+        if med_km > 300.0:
+            sample_addr = next((str(a)[:90] for _, _, a in coord_samples if a), "без адреса")
+            self.log(
+                f"⚠ ЦИАН: все {len(coord_samples)} объявлений с координатами находятся в ~{med_km:.0f} км от зоны поиска "
+                f"(region={regs}, пример: «{sample_addr}»). Вероятно, указан неверный ID региона ЦИАН — "
+                "откройте «Управление сессией → 3. Источники» и нажмите «Автоопределить по зонам»."
+            )
+
+    def _record_coord(self, item, samples):
+        lat, lon = item.get("lat"), item.get("lon")
+        if lat is None or lon is None:
+            return
+        try:
+            samples.append((float(lat), float(lon), item.get("address") or ""))
+        except (TypeError, ValueError):
+            pass
+
     def listings(self):
+        try:
+            regs = self._regions_list()
+        except ValueError as e:
+            self.log(f"⚠ {e}")
+            raise
         ck = self.checkpoint
         if ck.get("pass_finished"):
             ck.clear()
@@ -524,27 +614,107 @@ class Cian(Scraper):
         pts = list((self.cfg.get("filters") or {}).get("property_types") or ["flat"])
         want_flat = "flat" in pts
         sub_types = [SUBURBAN_OBJECT_TYPES[p] for p in pts if p in SUBURBAN_OBJECT_TYPES]
-        if want_flat:
-            mode_kind = ck.get("cian_mode")
-            if mode_kind == "incremental":
-                known = ck.get("known") or self._known_repairs() or {}
-                self._known_extra_ids = set(ck.get("known_extra_ids") or ())
-                yield from self._listings_incremental(limit, known)
-            elif mode_kind == "full":
-                yield from self._listings_full(limit)
+        coord_samples = []
+        try:
+            if len(regs) > 1:
+                yield from self._listings_multi_region(regs, limit, want_flat, sub_types, coord_samples)
             else:
-                known = self._known_repairs()
-                if known:
-                    ck["cian_mode"] = "incremental"
-                    ck["known"] = known
-                    ck["known_extra_ids"] = sorted(getattr(self, "_known_extra_ids", set()))
-                    yield from self._listings_incremental(limit, known)
-                else:
-                    ck["cian_mode"] = "full"
-                    yield from self._listings_full(limit)
-        if sub_types:
-            yield from self._listings_suburban(limit, sub_types, finish_run=not want_flat)
+                if want_flat:
+                    mode_kind = ck.get("cian_mode")
+                    if mode_kind == "incremental":
+                        known = ck.get("known") or self._known_repairs() or {}
+                        self._known_extra_ids = set(ck.get("known_extra_ids") or ())
+                        gen = self._listings_incremental(limit, known)
+                    elif mode_kind == "full":
+                        gen = self._listings_full(limit)
+                    else:
+                        known = self._known_repairs()
+                        if known:
+                            ck["cian_mode"] = "incremental"
+                            ck["known"] = known
+                            ck["known_extra_ids"] = sorted(getattr(self, "_known_extra_ids", set()))
+                            gen = self._listings_incremental(limit, known)
+                        else:
+                            ck["cian_mode"] = "full"
+                            gen = self._listings_full(limit)
+                    for item in gen:
+                        self._record_coord(item, coord_samples)
+                        yield item
+                if sub_types:
+                    for item in self._listings_suburban(limit, sub_types, finish_run=not want_flat):
+                        self._record_coord(item, coord_samples)
+                        yield item
+        finally:
+            if coord_samples:
+                self._check_geo_sanity(coord_samples, regs)
         ck["pass_finished"] = True
+
+    def _listings_multi_region(self, regs, limit, want_flat, sub_types, coord_samples):
+        """Последовательно обходит несколько region ID (на стыке субъектов РФ), дедуплицируя объявления."""
+        seen = set()
+        total_sum = 0
+        total_known = True
+        any_truncated = False
+        max_pages_hit = 1
+        max_next_page = 1
+
+        if want_flat:
+            self.repairs = {}
+            self.skip_missing_ids = set()
+            for rid in regs:
+                self._active_region = rid
+                try:
+                    page = 1
+                    pages = 1
+                    r_total = None
+                    while page <= pages and page <= limit:
+                        offers, tot = self._load(page, None)
+                        if tot is not None:
+                            r_total = tot
+                            pages = self._count(tot)
+                        else:
+                            total_known = False
+                        self.log(f"регион {rid}, страница {page}/{pages}: {len(offers)} объявлений")
+                        for o in offers:
+                            item = self._normalize(o, in_main=True)
+                            sid = str(item["source_id"])
+                            if sid not in seen:
+                                seen.add(sid)
+                                self._record_coord(item, coord_samples)
+                                yield item
+                        if not offers:
+                            break
+                        page += 1
+                        if page <= pages and page <= limit:
+                            self.wait()
+                    if page <= pages:
+                        any_truncated = True
+                    max_pages_hit = max(max_pages_hit, pages)
+                    max_next_page = max(max_next_page, page)
+                    if r_total is not None:
+                        total_sum += int(r_total)
+                finally:
+                    self._active_region = None
+
+        if sub_types:
+            for rid in regs:
+                self._active_region = rid
+                try:
+                    for item in self._listings_suburban(limit, sub_types, finish_run=False):
+                        sid = str(item["source_id"])
+                        if sid not in seen:
+                            seen.add(sid)
+                            self._record_coord(item, coord_samples)
+                            yield item
+                finally:
+                    self._active_region = None
+
+        if want_flat:
+            fin_next = limit + 1 if any_truncated else max_next_page
+            fin_pages = max(max_pages_hit, limit + 1) if any_truncated else max_pages_hit
+            self.finish(fin_next, fin_pages, limit, len(seen), total_sum if total_known else None)
+        elif sub_types:
+            self.finish(max_next_page, max_pages_hit, limit, len(seen), None)
 
     def _listings_suburban(self, limit, object_types, finish_run=False):
         page = 1

@@ -257,6 +257,10 @@ class SessionManager:
                 for sn, sv in sites.items():
                     if sn in cfg["sites"] and isinstance(sv, dict):
                         cfg["sites"][sn].update(sv)
+                        if "bbox" in sv and not sv.get("bbox"):
+                            cfg["sites"][sn].pop("bbox", None)
+                        if sn == "cian" and "regions" in sv and not sv.get("regions"):
+                            cfg["sites"]["cian"].pop("regions", None)
             settings.sync_zone_fields(cfg, prefer="region")
 
             # Сохраняем только session keys в settings.json новой сессии (не перезаписывая DEVICE_FILE)

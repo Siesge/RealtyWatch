@@ -1580,5 +1580,7 @@ tr.spotlighted td { background: color-mix(in srgb, var(--accent) 11%, transparen
 .sites-auto-status.busy { color: #3E7BFA; font-weight: 600; }
 .sites-auto-status.manual { color: #D98A1F; }
 .sites-auto-status.warn { color: #D9534F; }
+.sites-auto-warnings { font-size: 11.5px; line-height: 1.4; color: #9A6412; background: rgba(217, 138, 31, .09);
+  border: 1px solid rgba(217, 138, 31, .32); border-radius: 8px; padding: 7px 10px; margin-bottom: 10px; }
 
 

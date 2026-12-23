@@ -1,12 +1,15 @@
 """Пресеты городов, поиск границ в OpenStreetMap (Nominatim) и разбор ссылок ЦИАН/Авито/Яндекс."""
 import json
+import math
 import re
 import urllib.parse
 import urllib.request
 
 from . import geo, geo_catalog, settings
 
-USER_AGENT = "RealtyWatch/1.9 (desktop region setup)"
+USER_AGENT = "RealtyWatch/1.9.1 (desktop region setup)"
+_REVERSE_CACHE = {}
+_REVERSE_CACHE_MAX = 256
 
 CITY_PRESETS = [
     {
@@ -38,7 +41,7 @@ CITY_PRESETS = [
         "address_strip_terms": ["россия", "республика крым", "крым республика", "респ. крым", "городской округ симферополь", "г. симферополь", "симферополь"],
         "zone_a_radius_m": 1500, "zone_b_radius_m": 6000, "zone_c_radius_m": 20000,
         "sites": {
-            "cian": {"region": 175657, "host": "krym.cian.ru"},
+            "cian": {"region": 184734, "host": "krym.cian.ru"},
             "avito": {"search_url": "https://www.avito.ru/simferopol/kvartiry/prodam-ASgBAgICAUSSA8YQ", "strict_prefix": True},
             "yandex": {"region_path": "simferopol", "city_rgid": ""},
         },
@@ -54,7 +57,7 @@ CITY_PRESETS = [
         "address_strip_terms": ["россия", "город федерального значения севастополь", "г. севастополь", "севастополь"],
         "zone_a_radius_m": 2000, "zone_b_radius_m": 8000, "zone_c_radius_m": 25000,
         "sites": {
-            "cian": {"region": 184610, "host": "sevastopol.cian.ru"},
+            "cian": {"region": 184723, "host": "sevastopol.cian.ru"},
             "avito": {"search_url": "https://www.avito.ru/sevastopol/kvartiry/prodam-ASgBAgICAUSSA8YQ", "strict_prefix": True},
             "yandex": {"region_path": "sevastopol", "city_rgid": ""},
         },
@@ -70,7 +73,7 @@ CITY_PRESETS = [
         "address_strip_terms": ["россия", "республика крым", "городской округ алушта", "г. алушта", "алушта"],
         "zone_a_radius_m": 1200, "zone_b_radius_m": 3500, "zone_c_radius_m": 18000,
         "sites": {
-            "cian": {"region": 184738, "host": "krym.cian.ru"},
+            "cian": {"region": 184725, "host": "krym.cian.ru"},
             "avito": {"search_url": "https://www.avito.ru/alushta/kvartiry/prodam-ASgBAgICAUSSA8YQ", "strict_prefix": True},
             "yandex": {"region_path": "alushta", "city_rgid": ""},
         },
@@ -86,7 +89,7 @@ CITY_PRESETS = [
         "address_strip_terms": ["россия", "республика крым", "городской округ евпатория", "г. евпатория", "евпатория"],
         "zone_a_radius_m": 1500, "zone_b_radius_m": 4500, "zone_c_radius_m": 15000,
         "sites": {
-            "cian": {"region": 184740, "host": "krym.cian.ru"},
+            "cian": {"region": 184730, "host": "krym.cian.ru"},
             "avito": {"search_url": "https://www.avito.ru/evpatoriya/kvartiry/prodam-ASgBAgICAUSSA8YQ", "strict_prefix": True},
             "yandex": {"region_path": "evpatoriya", "city_rgid": ""},
         },
@@ -102,7 +105,7 @@ CITY_PRESETS = [
         "address_strip_terms": ["россия", "республика крым", "городской округ феодосия", "г. феодосия", "феодосия"],
         "zone_a_radius_m": 1500, "zone_b_radius_m": 4500, "zone_c_radius_m": 18000,
         "sites": {
-            "cian": {"region": 184741, "host": "krym.cian.ru"},
+            "cian": {"region": 184737, "host": "krym.cian.ru"},
             "avito": {"search_url": "https://www.avito.ru/feodosiya/kvartiry/prodam-ASgBAgICAUSSA8YQ", "strict_prefix": True},
             "yandex": {"region_path": "feodosiya", "city_rgid": ""},
         },
@@ -118,7 +121,7 @@ CITY_PRESETS = [
         "address_strip_terms": ["россия", "республика крым", "городской округ керчь", "г. керчь", "керчь"],
         "zone_a_radius_m": 1800, "zone_b_radius_m": 6000, "zone_c_radius_m": 18000,
         "sites": {
-            "cian": {"region": 184742, "host": "krym.cian.ru"},
+            "cian": {"region": 184731, "host": "krym.cian.ru"},
             "avito": {"search_url": "https://www.avito.ru/kerch/kvartiry/prodam-ASgBAgICAUSSA8YQ", "strict_prefix": True},
             "yandex": {"region_path": "kerch", "city_rgid": ""},
         },
@@ -166,7 +169,7 @@ CITY_PRESETS = [
         "address_strip_terms": ["россия", "краснодарский край", "г. анапа", "анапа"],
         "zone_a_radius_m": 1500, "zone_b_radius_m": 4500, "zone_c_radius_m": 20000,
         "sites": {
-            "cian": {"region": 4653, "host": "anapa.cian.ru"},
+            "cian": {"region": 174191, "host": "anapa.cian.ru"},
             "avito": {"search_url": "https://www.avito.ru/anapa/kvartiry/prodam-ASgBAgICAUSSA8YQ", "strict_prefix": True},
             "yandex": {"region_path": "anapa", "city_rgid": ""},
         },
@@ -182,7 +185,7 @@ CITY_PRESETS = [
         "address_strip_terms": ["россия", "краснодарский край", "г. геленджик", "геленджик"],
         "zone_a_radius_m": 1500, "zone_b_radius_m": 4500, "zone_c_radius_m": 20000,
         "sites": {
-            "cian": {"region": 4712, "host": "gelendzhik.cian.ru"},
+            "cian": {"region": 4717, "host": "gelendzhik.cian.ru"},
             "avito": {"search_url": "https://www.avito.ru/gelendzhik/kvartiry/prodam-ASgBAgICAUSSA8YQ", "strict_prefix": True},
             "yandex": {"region_path": "gelendzhik", "city_rgid": ""},
         },
@@ -198,7 +201,7 @@ CITY_PRESETS = [
         "address_strip_terms": ["россия", "краснодарский край", "г. новороссийск", "новороссийск"],
         "zone_a_radius_m": 1800, "zone_b_radius_m": 6000, "zone_c_radius_m": 20000,
         "sites": {
-            "cian": {"region": 4897, "host": "novorossiysk.cian.ru"},
+            "cian": {"region": 4896, "host": "novorossiysk.cian.ru"},
             "avito": {"search_url": "https://www.avito.ru/novorossiysk/kvartiry/prodam-ASgBAgICAUSSA8YQ", "strict_prefix": True},
             "yandex": {"region_path": "novorossiysk", "city_rgid": ""},
         },
@@ -246,7 +249,7 @@ CITY_PRESETS = [
         "address_strip_terms": ["россия", "тверская область", "городской округ тверь", "г. тверь", "тверь"],
         "zone_a_radius_m": 1500, "zone_b_radius_m": 6000, "zone_c_radius_m": 20000,
         "sites": {
-            "cian": {"region": 5013, "host": "tver.cian.ru"},
+            "cian": {"region": 176083, "host": "tver.cian.ru"},
             "avito": {"search_url": "https://www.avito.ru/tver/kvartiry/prodam-ASgBAgICAUSSA8YQ", "strict_prefix": True},
             "yandex": {"region_path": "tver", "city_rgid": ""},
         },
@@ -372,13 +375,26 @@ def search_osm_city(query, limit=6):
 
 
 def _lookup_cian_region(city_name, subject_name=None):
-    """Пытается определить numeric region_id ЦИАН через публичный geosuggest; при сбое возвращает None."""
+    """Определяет numeric region_id ЦИАН: сначала по проверенному каталогу РФ, затем через geosuggest; при сбое None."""
+    name_low = str(city_name or "").strip().lower()
+    subj_low = str(subject_name or "").strip().lower()
+    if name_low:
+        for e in geo_catalog.CATALOG_ENTRIES:
+            if e.get("is_region"):
+                continue
+            if e["short_name"].lower() != name_low and e["display_name"].lower() != name_low:
+                continue
+            if subj_low and e.get("subject"):
+                e_subj = e["subject"].lower()
+                if subj_low not in e_subj and e_subj not in subj_low:
+                    continue
+            rid = (e.get("sites") or {}).get("cian", {}).get("region")
+            if rid is not None and str(rid).isdigit() and int(rid) > 0:
+                return int(rid)
     try:
         q = urllib.parse.urlencode({"query": city_name})
         data = _http_get_json(f"https://www.cian.ru/api/geo/geosuggest/?{q}", timeout=6)
         items = data.get("data") if isinstance(data, dict) else (data if isinstance(data, list) else [])
-        name_low = str(city_name or "").strip().lower()
-        subj_low = str(subject_name or "").strip().lower()
         best = None
         for it in items or []:
             if not isinstance(it, dict):
@@ -398,7 +414,13 @@ def _lookup_cian_region(city_name, subject_name=None):
 
 
 def _reverse_osm(lat, lon):
-    """Обратное геокодирование координат через Nominatim OSM; возвращает dict или None."""
+    """Обратное геокодирование координат через Nominatim OSM (с небольшим кэшем); возвращает dict или None."""
+    try:
+        key = (round(float(lat), 3), round(float(lon), 3))
+    except (TypeError, ValueError):
+        return None
+    if key in _REVERSE_CACHE:
+        return _REVERSE_CACHE[key]
     try:
         params = urllib.parse.urlencode({
             "lat": f"{float(lat):.6f}",
@@ -407,10 +429,93 @@ def _reverse_osm(lat, lon):
             "addressdetails": 1,
             "accept-language": "ru",
         })
-        data = _http_get_json(f"https://nominatim.openstreetmap.org/reverse?{params}", timeout=8)
-        return data if isinstance(data, dict) else None
+        data = _http_get_json(f"https://nominatim.openstreetmap.org/reverse?{params}", timeout=6)
+        if isinstance(data, dict):
+            if len(_REVERSE_CACHE) >= _REVERSE_CACHE_MAX:
+                _REVERSE_CACHE.pop(next(iter(_REVERSE_CACHE)), None)
+            _REVERSE_CACHE[key] = data
+            return data
+        return None
     except Exception:
         return None
+
+
+def _buffered_bbox(union_bbox, span_m):
+    """Расширяет bbox зоны с безопасным запасом (минимум ±5 км или ±25% размаха), чтобы не терять объекты на границе."""
+    min_lat, max_lat, min_lon, max_lon = [float(x) for x in union_bbox]
+    buf_m = max(5000.0, 0.25 * float(span_m or 0.0))
+    mid_lat = (min_lat + max_lat) / 2.0
+    dlat = buf_m / 110540.0
+    dlon = buf_m / max(1.0, 111320.0 * max(0.1, abs(math.cos(math.radians(mid_lat)))))
+    return (
+        [
+            round(min_lat - dlat, 6),
+            round(max_lat + dlat, 6),
+            round(min_lon - dlon, 6),
+            round(max_lon + dlon, 6),
+        ],
+        round(buf_m / 1000.0, 1),
+    )
+
+
+def _probe_area_osm(clat, clon, search_bbox):
+    """Проверяет центр и до 4 углов search_bbox через Nominatim OSM (не более 5 запросов, устойчиво к офлайну)."""
+    min_lat, max_lat, min_lon, max_lon = search_bbox
+    candidates = [
+        (clat, clon),
+        (min_lat, min_lon),
+        (min_lat, max_lon),
+        (max_lat, min_lon),
+        (max_lat, max_lon),
+    ]
+    seen_pts = set()
+    sample_pts = []
+    for plat, plon in candidates:
+        pk = (round(float(plat), 2), round(float(plon), 2))
+        if pk not in seen_pts:
+            seen_pts.add(pk)
+            sample_pts.append((float(plat), float(plon)))
+        if len(sample_pts) >= 5:
+            break
+
+    center_rev = None
+    subjects = []
+    seen_subj = set()
+    districts = []
+    seen_dist = set()
+    settlements = []
+    seen_settle = set()
+
+    for idx, (plat, plon) in enumerate(sample_pts):
+        rev = _reverse_osm(plat, plon)
+        if idx == 0:
+            center_rev = rev
+        if not isinstance(rev, dict):
+            continue
+        addr = rev.get("address") or {}
+        st_name = str(addr.get("state") or addr.get("region") or "").strip()
+        if st_name:
+            found_s = geo_catalog.find_subject(st_name)
+            if found_s and found_s["key"] not in seen_subj:
+                seen_subj.add(found_s["key"])
+                subjects.append(found_s)
+        for dk in ("county", "district", "municipality"):
+            dv = str(addr.get(dk) or "").strip()
+            if dv and dv.lower() not in seen_dist:
+                seen_dist.add(dv.lower())
+                districts.append(dv)
+        for sk in ("city", "town", "village"):
+            sv = str(addr.get(sk) or "").strip()
+            if sv and sv.lower() not in seen_settle:
+                seen_settle.add(sv.lower())
+                settlements.append(sv)
+
+    return {
+        "center_rev": center_rev,
+        "subjects": subjects,
+        "districts": districts,
+        "settlements": settlements,
+    }
 
 
 def search_catalog(query, include_osm=True, limit=12):
@@ -606,7 +711,7 @@ def _boundary_bbox_and_span(bdef):
     c = rb["center"]
     r = float(rb["radius_m"] or 0)
     dlat = r / 110540.0
-    dlon = r / max(1.0, 111320.0 * max(0.1, abs(__import__("math").cos(__import__("math").radians(c[0])))))
+    dlon = r / max(1.0, 111320.0 * max(0.1, abs(math.cos(math.radians(c[0])))))
     return (c[0] - dlat, c[0] + dlat, c[1] - dlon, c[1] + dlon), r * 2.0
 
 
@@ -625,16 +730,19 @@ def _zone_inside(inner_rb, outer_rb):
     return geo.haversine_m(ilat, ilon, float(oc[0]), float(oc[1])) <= float(outer_rb.get("radius_m") or 0) * 1.15
 
 
-def _format_sources_summary(display_name, subject_name, sites):
+def _format_sources_summary(display_name, subject_name, sites, buf_km=None):
     c = sites.get("cian") or {}
     c_reg = f"[{', '.join(str(x) for x in c['regions'])}]" if isinstance(c.get("regions"), list) and c["regions"] else str(c.get("region") or "")
-    c_txt = f"{c.get('host') or 'www.cian.ru'} ({c_reg})"
+    c_bbox = f", bbox ±{buf_km:g} км" if c.get("bbox") and buf_km else (", bbox" if c.get("bbox") else "")
+    c_txt = f"{c.get('host') or 'www.cian.ru'} ({c_reg}{c_bbox})"
     a_url = str((sites.get("avito") or {}).get("search_url") or "")
     a_slug = a_url.split("avito.ru/")[-1].split("/")[0] if "avito.ru/" in a_url else a_url
-    a_mode = "строго город" if (sites.get("avito") or {}).get("strict_prefix") is not False else "регион/область"
-    y_path = str((sites.get("yandex") or {}).get("region_path") or "")
+    a_mode = "строго город" if (sites.get("avito") or {}).get("strict_prefix") is not False else "регион, фильтр по C"
+    y = sites.get("yandex") or {}
+    y_path = str(y.get("region_path") or "")
+    y_bbox = f" (bbox ±{buf_km:g} км)" if y.get("bbox") and buf_km else (" (bbox)" if y.get("bbox") else "")
     loc = f"{display_name} ({subject_name})" if subject_name and subject_name.lower() not in display_name.lower() else display_name
-    return f"✓ {loc} · ЦИАН {c_txt} · Авито {a_slug} ({a_mode}) · Яндекс {y_path}"
+    return f"✓ {loc} · ЦИАН {c_txt} · Авито {a_slug} ({a_mode}) · Яндекс {y_path}{y_bbox}"
 
 
 def resolve_from_map(payload):
@@ -713,7 +821,9 @@ def resolve_from_map(payload):
                 seen_ids.add(m["id"])
                 matched.append(m)
 
-    rev = _reverse_osm(clat, clon)
+    search_bbox, buf_km = _buffered_bbox(union_bbox, span_m)
+    probe = _probe_area_osm(clat, clon, search_bbox)
+    rev = probe["center_rev"]
     addr = (rev or {}).get("address") or {}
     state_name = str(addr.get("state") or addr.get("region") or "").strip()
     rev_city = str(addr.get("city") or addr.get("town") or addr.get("municipality") or addr.get("village") or "").strip()
@@ -741,24 +851,33 @@ def resolve_from_map(payload):
     subj = rev_subj
     if subj is None and matched:
         subj = geo_catalog.FEDERAL_SUBJECTS.get(matched[0].get("subject_key") or "")
+    if subj is None and probe["subjects"]:
+        subj = probe["subjects"][0]
     if subj is None:
         subj = geo_catalog.nearest_subject(clat, clon)
 
-    matched_subj_keys = []
+    touched_subj_keys = []
+    if subj and subj.get("key"):
+        touched_subj_keys.append(subj["key"])
+    for ps in probe["subjects"]:
+        if ps["key"] not in touched_subj_keys:
+            touched_subj_keys.append(ps["key"])
     for m in matched:
         sk = m.get("subject_key")
-        if sk and sk not in matched_subj_keys:
-            matched_subj_keys.append(sk)
+        if sk and sk not in touched_subj_keys:
+            touched_subj_keys.append(sk)
 
-    wide_or_multi = len(matched) >= 2 or span_m > 24000.0 or not matched
+    warnings = []
+    wide_or_multi = len(matched) >= 2 or len(touched_subj_keys) >= 2 or span_m > 24000.0 or not matched
+    use_bbox = search_bbox if (wide_or_multi and span_m <= 120000.0) else None
     if not wide_or_multi and len(matched) == 1:
         m = matched[0]
         display_name = str(p.get("name") or m["display_name"]).strip()
         short_name = m["short_name"]
         sites = {
-            "cian": dict(m["sites"]["cian"]),
+            "cian": {**dict(m["sites"]["cian"]), "bbox": None},
             "avito": dict(m["sites"]["avito"]),
-            "yandex": dict(m["sites"]["yandex"]),
+            "yandex": {**dict(m["sites"]["yandex"]), "bbox": None},
         }
         if span_m > 12000.0:
             sites["avito"]["strict_prefix"] = False
@@ -775,10 +894,10 @@ def resolve_from_map(payload):
 
         c_reg = subj["cian_region"] if subj else 1
         c_host = subj["cian_host"] if subj else "www.cian.ru"
-        if len(matched_subj_keys) >= 2:
+        if len(touched_subj_keys) >= 2:
             subj_regs = sorted({
                 int(geo_catalog.FEDERAL_SUBJECTS[sk]["cian_region"])
-                for sk in matched_subj_keys
+                for sk in touched_subj_keys
                 if sk in geo_catalog.FEDERAL_SUBJECTS
             })
             cian_cfg = {"region": c_reg, "host": c_host}
@@ -797,13 +916,44 @@ def resolve_from_map(payload):
             cian_cfg = {"region": c_reg, "host": c_host}
             cian_mode = "subject"
 
+        if use_bbox is not None and cian_mode != "exact":
+            cian_cfg["bbox"] = list(use_bbox)
+        elif cian_mode == "subject":
+            warnings.append(
+                f"ЦИАН: зона слишком широкая (>{round(span_m / 1000.0)} км) — поиск идёт по субъекту «{subj['name'] if subj else ''}» с локальным фильтром по контуру C."
+            )
+
         a_slug = subj["avito_slug"] if subj else geo_catalog.avito_slug(short_name)
-        y_slug = subj["yandex_path"] if subj else geo_catalog.yandex_slug(short_name)
+        subj_set = set(touched_subj_keys)
+        if subj_set == {"moscow", "mosobl"}:
+            y_slug = "moskva_i_moskovskaya_oblast"
+        elif subj_set == {"spb", "lenobl"}:
+            y_slug = "sankt-peterburg_i_leningradskaya_oblast"
+        else:
+            y_slug = subj["yandex_path"] if subj else geo_catalog.yandex_slug(short_name)
+        y_cfg = {"region_path": y_slug, "city_rgid": ""}
+        if use_bbox is not None:
+            y_cfg["bbox"] = list(use_bbox)
+        if len(touched_subj_keys) >= 2 and y_slug not in ("moskva_i_moskovskaya_oblast", "sankt-peterburg_i_leningradskaya_oblast"):
+            other_names = [
+                geo_catalog.FEDERAL_SUBJECTS[sk]["name"]
+                for sk in touched_subj_keys[1:]
+                if sk in geo_catalog.FEDERAL_SUBJECTS
+            ]
+            if other_names:
+                warnings.append(
+                    f"Яндекс: поиск идёт по основному субъекту «{subj['name'] if subj else ''}» — объявления из соседнего субъекта ({', '.join(other_names)}) лучше собирать отдельной сессией."
+                )
+
         sites = {
             "cian": cian_cfg,
             "avito": {"search_url": f"https://www.avito.ru/{a_slug}/kvartiry/prodam", "strict_prefix": False},
-            "yandex": {"region_path": y_slug, "city_rgid": ""},
+            "yandex": y_cfg,
         }
+        subj_label = subj["name"] if subj else "регион"
+        warnings.append(
+            f"Авито: поиск идёт по субъекту «{subj_label}» без сужения по координатам (в выдаче Авито часть объявлений не содержит координат) — объекты вне внешнего контура C отсеиваются локально."
+        )
 
     adjusted_zones = []
     if disjoint_untouched:
@@ -850,7 +1000,7 @@ def resolve_from_map(payload):
         "zone_c": zc,
     }
     subj_name = subj["name"] if subj else ""
-    summary = _format_sources_summary(display_name, subj_name, sites)
+    summary = _format_sources_summary(display_name, subj_name, sites, buf_km=(buf_km if use_bbox is not None else None))
     return {
         "region": reg,
         "sites": sites,
@@ -863,6 +1013,10 @@ def resolve_from_map(payload):
             "subject": subj_name,
             "wide_or_multi": wide_or_multi,
             "span_km": round(span_m / 1000.0, 1),
+            "districts": probe["districts"],
+            "search_bbox": list(use_bbox) if use_bbox is not None else None,
+            "bbox_buffer_km": buf_km if use_bbox is not None else None,
+            "warnings": warnings,
             "summary": summary,
         },
     }

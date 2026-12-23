@@ -804,6 +804,10 @@ def resolve_region_location(body: dict = Body(...)):
         for sn, sv in (resolved.get("sites") or {}).items():
             if sn in cfg.get("sites", {}) and isinstance(sv, dict):
                 cfg["sites"][sn].update(sv)
+                if "bbox" in sv and not sv.get("bbox"):
+                    cfg["sites"][sn].pop("bbox", None)
+                if sn == "cian" and "regions" in sv and not sv.get("regions"):
+                    cfg["sites"]["cian"].pop("regions", None)
         settings.sync_zone_fields(cfg, prefer="region")
         settings.save(cfg)
         resolved.update(_reclassify(cfg))
@@ -839,6 +843,8 @@ def update_session_full(body: dict = Body(...)):
         for sn, sv in b["sites"].items():
             if sn in cfg.get("sites", {}) and isinstance(sv, dict):
                 cfg["sites"][sn].update(sv)
+                if "bbox" in sv and not sv.get("bbox"):
+                    cfg["sites"][sn].pop("bbox", None)
                 if sn == "cian" and "regions" in sv and not sv.get("regions"):
                     cfg["sites"]["cian"].pop("regions", None)
     settings.save(cfg)

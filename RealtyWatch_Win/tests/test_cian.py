@@ -737,5 +737,90 @@ class CianStateAndFallback(Case):
         self.assertEqual(b_calls["n"], 2)
 
 
+class CianRegionAndBboxSafety(unittest.TestCase):
+    def setUp(self):
+        isolate(self)
+        self.log = []
+
+    def _make_cian(self, cian_site=None, prop_types=None, region_cfg=None):
+        cfg = settings.load()
+        if cian_site is not None:
+            cfg["sites"]["cian"] = cian_site
+        if prop_types is not None:
+            cfg["filters"]["property_types"] = prop_types
+        if region_cfg is not None:
+            cfg["region"] = region_cfg
+        c = Cian(cfg, self.log.append, None, lambda **k: None)
+        c.wait = lambda *a, **k: None
+        return c
+
+    def test_empty_region_raises_clear_error(self):
+        c = self._make_cian({"region": None, "regions": None, "host": "krym.cian.ru"})
+        with self.assertRaises(ValueError) as ctx:
+            list(c.listings())
+        self.assertIn("Автоопределить по зонам", str(ctx.exception))
+        self.assertTrue(any("region" in m for m in self.log))
+
+    def test_bbox_in_json_query_and_page_url_and_backward_compat(self):
+        c_no = self._make_cian({"region": 181462, "host": "krym.cian.ru"})
+        self.assertNotIn("bbox", c_no._json_query(1))
+        self.assertNotIn("bbox=", c_no._page_url(1))
+
+        bb = [44.896815, 45.050339, 33.525093, 33.75724]
+        c_bb = self._make_cian({"region": 181462, "host": "krym.cian.ru", "bbox": bb})
+        expected_jq_bb = {"type": "term", "value": [[33.525093, 44.896815], [33.75724, 45.050339]]}
+        self.assertEqual(c_bb._json_query(1)["bbox"], expected_jq_bb)
+        self.assertEqual(c_bb._json_query(1, kind="suburban", object_types=[1])["bbox"], expected_jq_bb)
+        self.assertIn("bbox=44.896815%2C33.525093%2C45.050339%2C33.757240", c_bb._page_url(1))
+        self.assertIn("bbox=44.896815%2C33.525093%2C45.050339%2C33.757240", c_bb._page_url(1, kind="suburban", object_types=[1]))
+
+    def test_multi_region_page_url_and_listings_iterates_all_regions(self):
+        c = self._make_cian({"region": 181462, "regions": [181462, 184723], "host": "krym.cian.ru"})
+        u = c._page_url(1)
+        self.assertIn("region=181462", u)
+        self.assertIn("region=184723", u)
+
+        def make_offer(cid):
+            o = cian_offer(listings("cian", 1)[0])
+            o["cianId"] = cid
+            return o
+
+        r1_offers = [make_offer(100 + i) for i in range(10)]
+        r2_offers = [r1_offers[-1]] + [make_offer(200 + i) for i in range(9)]
+        seen_regs = []
+
+        def fake_load(page, repair=None):
+            seen_regs.append(c._active_region)
+            if c._active_region == 181462:
+                return r1_offers, len(r1_offers)
+            return r2_offers, len(r2_offers)
+
+        c._load = fake_load
+        got = list(c.listings())
+        self.assertEqual(seen_regs, [181462, 184723])
+        self.assertEqual(len(got), 19)
+        self.assertTrue(c.complete)
+
+    def test_post_run_geo_sanity_warning(self):
+        reg = {
+            "preset_id": "test-krym",
+            "display_name": "Симферополь — Саки",
+            "center": [44.97, 33.64],
+            "zone_c": {"mode": "circle", "center": [44.97, 33.64], "radius_m": 15000, "polygon": None},
+        }
+        c = self._make_cian({"region": 4591, "host": "krym.cian.ru"}, region_cfg=reg)
+        far = [(56.63 + i * 0.001, 47.88, f"Марий Эл, Йошкар-Ола, ул. Тест, {i}") for i in range(12)]
+        c._check_geo_sanity(far, [4591])
+        self.assertTrue(any("⚠ ЦИАН:" in m and "неверный ID региона" in m for m in self.log))
+
+        self.log.clear()
+        c._check_geo_sanity(far[:5], [4591])
+        self.assertEqual(self.log, [], "меньше 10 объявлений не должно вызывать предупреждение")
+
+        near = [(44.97 + i * 0.001, 33.64, f"Крым, {i}") for i in range(12)]
+        c._check_geo_sanity(near, [181462])
+        self.assertEqual(self.log, [], "объявления внутри зоны C не должны вызывать предупреждение")
+
+
 if __name__ == "__main__":
     unittest.main()

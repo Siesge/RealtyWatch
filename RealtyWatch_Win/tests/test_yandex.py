@@ -356,5 +356,28 @@ class YandexPaginationSplitTests(Case):
         self.assertEqual(r["collected"], 500)
 
 
+class YandexBboxTests(Case):
+    def test_optional_bbox_in_page_url_and_backward_compat(self):
+        cfg = settings.load()
+        cfg["sites"]["yandex"] = {"region_path": "krym", "city_rgid": ""}
+        y_no = Yandex(cfg, lambda m: None, None, lambda **k: None)
+        q_no = parse_qs(urlsplit(y_no._page_url(0)).query)
+        for absent in ("leftLongitude", "rightLongitude", "bottomLatitude", "topLatitude"):
+            self.assertNotIn(absent, q_no)
+
+        cfg["sites"]["yandex"]["bbox"] = [44.896815, 45.050339, 33.525093, 33.757240]
+        y_bb = Yandex(cfg, lambda m: None, None, lambda **k: None)
+        for cat in ("flat", "house", "land"):
+            q = parse_qs(urlsplit(y_bb._page_url(2, price_min=5_000_000, price_max=15_000_000, category=cat)).query)
+            self.assertEqual(q["leftLongitude"], ["33.525093"])
+            self.assertEqual(q["rightLongitude"], ["33.757240"])
+            self.assertEqual(q["bottomLatitude"], ["44.896815"])
+            self.assertEqual(q["topLatitude"], ["45.050339"])
+            self.assertEqual(q["page"], ["3"])
+            self.assertEqual(q["priceMin"], ["5000000"])
+            self.assertEqual(q["priceMax"], ["15000000"])
+            self.assertEqual(q["sort"], ["DATE_DESC"])
+
+
 if __name__ == "__main__":
     unittest.main()
