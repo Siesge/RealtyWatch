@@ -144,6 +144,8 @@ MIGRATIONS = {
     "removed_at": "TEXT",              # когда снято
     "removed_reason": "TEXT",          # почему считается снятым (подсказка в интерфейсе)
     "imported_only": "INTEGER DEFAULT 0",  # 1 — добавлено выборочным импортом, пока не встречалось в своём сборе
+    "property_type": "TEXT DEFAULT 'flat'",  # flat | house | townhouse | dacha | land
+    "plot_area": "REAL",               # площадь участка в сотках (для домов/дач/таунхаусов/участков)
 }
 INDEXES = """
 CREATE INDEX IF NOT EXISTS ix_obj ON listings(object_id);
@@ -163,7 +165,7 @@ FIELDS = [
     "url", "title", "price", "price_m2", "rooms", "area", "living_area", "kitchen_area", "floor", "floors",
     "address", "lat", "lon", "zone", "renovation", "renovation_raw", "building_type", "build_year",
     "is_new_building", "seller_type", "description", "photo", "published_at", "flags", "excluded",
-    "fetch_mode", "details_fetched", "cluster_key", "raw",
+    "fetch_mode", "details_fetched", "cluster_key", "raw", "property_type", "plot_area",
 ]
 
 
@@ -188,24 +190,29 @@ def hidden_fresh(con, since=None):
 
 _init_lock = threading.Lock()
 _initialized = False
+_initialized_files = set()
 
 
-def connect():
+def connect(db_file=None):
     global _initialized
+    target = DB_FILE if db_file is None else db_file
+    key = str(target)
     with _init_lock:
-        if not _initialized:
-            con = sqlite3.connect(DB_FILE, timeout=30)
+        if (db_file is None and not _initialized) or key not in _initialized_files:
+            con = sqlite3.connect(target, timeout=30)
             con.execute("PRAGMA journal_mode=WAL")
             migrate(con)
             con.close()
-            _initialized = True
-    con = sqlite3.connect(DB_FILE, timeout=30)
+            _initialized_files.add(key)
+            if db_file is None:
+                _initialized = True
+    con = sqlite3.connect(target, timeout=30)
     con.execute("PRAGMA synchronous=NORMAL")
     con.row_factory = sqlite3.Row
     return con
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # Полный перечень колонок развивающихся таблиц: гарантирует бесконфликтную миграцию базы
 # с любой прошлой версии RealtyWatch без потери заметок, лайков, дизлайков и ручных объединений.
@@ -292,10 +299,11 @@ RUN_MIGRATIONS = {
 
 
 def reset():
-    """После замены файла базы (импорт) — заново проверить схему при следующем подключении."""
+    """После замены файла базы (импорт / переключение сессии) — заново проверить схему при следующем подключении."""
     global _initialized
     with _init_lock:
         _initialized = False
+        _initialized_files.clear()
 
 
 def get(con, source, source_id):

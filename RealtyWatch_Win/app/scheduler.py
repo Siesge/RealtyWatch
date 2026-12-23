@@ -79,7 +79,24 @@ class Scheduler:
             threading.Thread(target=self._loop, daemon=True, name="scheduler").start()
 
     def _save(self):
+        FILE.parent.mkdir(parents=True, exist_ok=True)
         FILE.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def reload_file(self, path=None):
+        """Переключает файл расписания (при смене активной сессии) и перечитывает настройки."""
+        global FILE
+        if path is not None:
+            FILE = path
+        with self.lock:
+            cfg = copy.deepcopy(DEFAULT)
+            try:
+                if FILE.exists():
+                    cfg.update(json.loads(FILE.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                pass
+            cfg["slots"] = clean_slots(cfg.get("slots"))
+            self.cfg = cfg
+            return copy.deepcopy(self.cfg)
 
     def weekly(self):
         return self.cfg.get("mode") == "weekly"

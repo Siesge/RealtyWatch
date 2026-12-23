@@ -42,7 +42,7 @@ const ICON = {
   spot: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>',
 };
 
-let LASTRUN = {}, ALL = [], OBJS = [], SETTINGS = null, view = "cards", jAfter = 0, lastStates = {};
+let LASTRUN = {}, ALL = [], OBJS = [], SETTINGS = null, BOUNDARIES = null, SESSIONS = { active_id: "yalta-default", sessions: [] }, SHOW_BC = false, view = "cards", jAfter = 0, lastStates = {};
 const EXPORT_PICK = new Set();
 let IMP_BATCH_ID = null, IMP_FILTER = "all", IMP_DETAIL = null, IMP_HIGHLIGHT_ID = null;
 let LAN_SUM = { enabled: false, listening: false, online_peers: 0, inbox_count: 0, outbox_count: 0, history_unread: 0, history_rev: 0, data_rev: 0, newer_db_peer: null };
@@ -62,7 +62,13 @@ const mln = n => n == null || !isFinite(n) ? "—" : NF_MLN.format(n / 1e6);
 const api = async (url, opts) => {
   const r = await fetch(url, opts);
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.detail || `Ошибка ${r.status}`);
+  if (!r.ok) {
+    const d = j.detail;
+    const msg = (d && typeof d === "object") ? (d.message || d.code || `Ошибка ${r.status}`) : (d || `Ошибка ${r.status}`);
+    const err = new Error(msg);
+    if (d && typeof d === "object" && d.code) err.code = d.code;
+    throw err;
+  }
   return j;
 };
 const post = (url, body) => api(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
@@ -95,6 +101,25 @@ const TSORT_DEF = ["first_seen", -1];
 let tableSort = (() => { const s = String(store.get("rw.tableSort", "")).split(":"); return s.length === 2 ? [s[0], s[1] === "1" ? 1 : -1] : TSORT_DEF.slice(); })();
 const median = a => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
 const plural = (n, one, few, many) => { const m10 = n % 10, m100 = n % 100; return m10 === 1 && m100 !== 11 ? one : m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20) ? few : many; };
+
+const PROP_ORDER = ["flat", "house", "townhouse", "dacha", "land"];
+const PROP_TYPES = {
+  flat: { label: "Квартиры", short: "квартира" },
+  house: { label: "Дома / коттеджи", short: "дом" },
+  townhouse: { label: "Таунхаусы", short: "таунхаус" },
+  dacha: { label: "Дачи", short: "дача" },
+  land: { label: "Участки", short: "участок" },
+};
+const propLabel = pt => (PROP_TYPES[pt] || PROP_TYPES.flat).short;
+const fmtSot = v => v == null || !Number.isFinite(+v) ? "—" : (+v % 1 === 0 ? String(+v) : (+v).toFixed(1).replace(".", ","));
+const optNumVal = sel => {
+  const el = $(sel);
+  if (!el) return null;
+  const s = String(el.value ?? "").trim().replace(",", ".");
+  if (s === "") return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+};
 
 // ---------- данные: объявления → объекты ----------
 async function loadData() {
@@ -142,7 +167,49 @@ function applyListingUpdates(updatedRows) {
   render();
   if (view === "dashboard" && typeof renderDashboard === "function") renderDashboard();
 }
-async function loadSettings() { SETTINGS = await api("/api/settings"); }
+function applyRegionLabels(cfg) {
+  if (!cfg) return;
+  const reg = cfg.region || {};
+  const za = reg.zone_a || {}, zb = reg.zone_b || {}, zc = reg.zone_c || {};
+  ZONE.A = za.label || (cfg.zone && cfg.zone.name) || "Зона A";
+  ZONE.B = zb.label || reg.display_name || "Город";
+  ZONE.C = zc.label || "Пригороды";
+  ZONE_SHORT.A = za.short_label || "Зона A";
+  ZONE_SHORT.B = zb.short_label || reg.short_name || "Город";
+  ZONE_SHORT.C = zc.short_label || "Пригород";
+  ZONE_TIP.A = `Зона A — ${ZONE.A} (${(za.mode === "polygon" ? "полигон" : "круг")})`;
+  ZONE_TIP.B = `Зона B — ${ZONE.B}`;
+  ZONE_TIP.C = `Зона C — ${ZONE.C}`;
+  for (const z of ["A", "B", "C"]) {
+    const lbl = $(`#zl-${z}`), wrap = $(`#zl-lbl-${z}`);
+    if (lbl) lbl.textContent = ZONE_SHORT[z];
+    if (wrap) wrap.title = ZONE_TIP[z];
+  }
+  const grp = $("#btnGroup");
+  if (grp) grp.title = `Разделить карточки на блоки по зонам (${ZONE_SHORT.A} / ${ZONE_SHORT.B} / ${ZONE_SHORT.C}) или показать одним списком`;
+  const bs = $("#brandSub");
+  if (bs) bs.textContent = cfg.session_name || `${reg.short_name || "Ялта"} · квартиры`;
+  const sn = $("#sessionName"), sr = $("#sessionReg");
+  if (sn) sn.textContent = cfg.session_name || `${reg.short_name || "Ялта"} · квартиры`;
+  if (sr) sr.textContent = reg.display_name || reg.short_name || "Ялта";
+  document.title = `RealtyWatch — ${cfg.session_name || reg.display_name || "Ялта"}`;
+}
+async function loadSettings() {
+  SETTINGS = await api("/api/settings");
+  try { BOUNDARIES = await api("/api/region/boundaries"); } catch { BOUNDARIES = null; }
+  applyRegionLabels(SETTINGS);
+}
+function recenterMaps(cfg) {
+  const reg = (cfg && cfg.region) || {};
+  const center = Array.isArray(reg.center) ? reg.center : ((cfg && cfg.zone && cfg.zone.center) || [44.49, 34.155]);
+  const zoom = Number(reg.zoom) || 12;
+  for (const M of [MAIN, SIDE]) {
+    if (!M || !M.map) continue;
+    M._zoneSig = null;
+    M.map.setView(center, zoom);
+    drawZone(M);
+  }
+}
 
 function relistedInfo(items, price) {
   const live = items.filter(i => i.active && !i.off_site && i.price);
@@ -222,7 +289,9 @@ function buildObjects() {
       renovation: manual_merged ? (p.renovation || reno[0] || null) : (p.excluded || !reno.length ? p.renovation : reno[0]),
       relisted: relistedInfo(items, price),
       first_seen: items.reduce((m, i) => (i.first_seen < m ? i.first_seen : m), p.first_seen),
-      zone: p.zone, rooms: p.rooms, area: p.area, floor: p.floor, floors: p.floors, lat: p.lat, lon: p.lon,
+      zone: p.zone, property_type: p.property_type || "flat", rooms: p.rooms, area: p.area,
+      plot_area: p.plot_area ?? items.find(i => i.plot_area != null)?.plot_area ?? null,
+      floor: p.floor, floors: p.floors, lat: p.lat, lon: p.lon,
       kitchen_area: p.kitchen_area ?? items.find(i => i.kitchen_area != null)?.kitchen_area ?? null,
       build_year: p.build_year ?? items.find(i => i.build_year != null)?.build_year ?? null,
       address: manual_merged
@@ -231,7 +300,11 @@ function buildObjects() {
       text,
     };
   });
-  OBJS.forEach(o => { o.price_m2 = o.price && o.area ? o.price / o.area : null; o.fresh = freshItems(o); });
+  OBJS.forEach(o => {
+    o.price_m2 = o.price && o.area ? o.price / o.area : null;
+    o.price_sot = o.price && o.plot_area ? o.price / o.plot_area : null;
+    o.fresh = freshItems(o);
+  });
   if (MERGE_PICK && !OBJS.some(o => o.id === MERGE_PICK)) MERGE_PICK = null;
   const liveIds = new Set(OBJS.map(o => o.id));
   for (const id of [...EXPORT_PICK]) if (!liveIds.has(id)) EXPORT_PICK.delete(id);
@@ -254,7 +327,7 @@ function readFilters() {
     amin: parseFloat($("#fAmin").value),
     kmin: parseFloat($("#fKmin").value), kmax: parseFloat($("#fKmax").value),
     ymin: parseInt($("#fYmin").value, 10), ymax: parseInt($("#fYmax").value, 10),
-    reno: $("#fReno").value, nb: $("#fNew").value,
+    reno: $("#fReno").value, nb: $("#fNew").value, propType: $("#fPropType")?.value || "",
     st: $("#fState").value, active: $("#fActive").checked, noCoords: $("#fNoCoords").checked,
     manual: $("#fManual").checked,
     liked: $("#fLiked").checked, hiddenOnly: $("#fHidden").checked, noDis: $("#fNoDis").checked,
@@ -266,8 +339,10 @@ function matchObject(o, f, { ignoreZone = false, allowRemoved = false } = {}) {
   if (!o) return false;
   // «Скрытые» показывают только квартиры с дизлайком; иначе их убирает галочка «исключить дизлайки»
   const { hiddenOnly, noDis } = f;
+  const pt = o.property_type || "flat";
   return o.sources.some(s => f.src.includes(s)) && (ignoreZone || f.zones.includes(o.zone)) &&
-    (o.rooms == null || f.rooms.includes(o.rooms)) &&
+    (!f.propType || pt === f.propType) &&
+    (pt !== "flat" || o.rooms == null || !f.rooms.length || f.rooms.includes(o.rooms)) &&
     !(f.pmin && o.price < f.pmin) && !(f.pmax && o.price > f.pmax) && !(f.amin && o.area < f.amin) &&
     (!Number.isFinite(f.kmin) || (o.kitchen_area != null && o.kitchen_area >= f.kmin)) &&
     (!Number.isFinite(f.kmax) || (o.kitchen_area != null && o.kitchen_area <= f.kmax)) &&
@@ -528,6 +603,8 @@ function cardImpNotesHtml(o) {
 }
 
 function card(o) {
+  const pt = o.property_type || "flat";
+  const isLand = pt === "land", isFlat = pt === "flat";
   const meta = [o.p.living_area && `жилая ${o.p.living_area} м²`, o.kitchen_area && `кухня ${o.kitchen_area} м²`, o.build_year && `${o.build_year} г.`].filter(Boolean).join(" · ");
   const rooms = o.rooms === 0 ? "студия" : o.rooms ?? "—";
   const n = o.items.length;
@@ -535,6 +612,21 @@ function card(o) {
   const expOn = EXPORT_PICK.has(o.id);
   const spOn = canSpotlight();
   const isSpot = !!(SPOTLIGHT && SPOTLIGHT.id === o.id);
+  const ptBadge = !isFlat ? `<span class="pill pt-badge" title="Тип объекта: ${esc(propLabel(pt))}">${esc(propLabel(pt))}</span>` : "";
+  const ppmLine = isLand
+    ? (o.price_sot ? `${fmt(o.price_sot)} ₽/сотку` : "участок")
+    : `${fmt(o.price_m2)} ₽/м²`;
+  const factsHtml = isFlat
+    ? `<div class="fact" title="Число комнат"><b>${rooms}</b><span>${o.rooms === 0 ? "" : "комнат"}</span></div>
+       <div class="fact" title="Общая площадь квартиры"><b>${o.area ?? "—"}</b><span>м² общая</span></div>
+       <div class="fact" title="Этаж квартиры / этажей в доме"><b>${o.floor ?? "?"}<small>/${o.floors ?? "?"}</small></b><span>этаж</span></div>`
+    : isLand
+      ? `<div class="fact" title="Площадь участка"><b>${fmtSot(o.plot_area)}</b><span>соток</span></div>
+         <div class="fact" title="Цена за сотку"><b>${o.price_sot ? fmt(o.price_sot) : "—"}</b><span>₽/сотку</span></div>
+         <div class="fact" title="Тип объекта"><b>земля</b><span>участок</span></div>`
+      : `<div class="fact" title="Площадь дома"><b>${o.area ?? "—"}</b><span>м² дом</span></div>
+         <div class="fact" title="Площадь участка"><b>${fmtSot(o.plot_area)}</b><span>соток</span></div>
+         <div class="fact" title="Этажность"><b>${o.floors ?? "?"}</b><span>${plural(o.floors || 0, "этаж", "этажа", "этажей")}</span></div>`;
   const multiTip = (o.manual_merged ? "В карточку добавлены объявления, объединённые вручную (описание и параметры — от первой выбранной карточки).\n\n" : "") +
     `Эта квартира найдена на: ${o.sources.map(s => SRC[s]).join(", ")} — объявления объединены в одну карточку.\n` +
     "Признаки одной квартиры: те же комнаты, этаж и этажность, площадь ±1 м², адрес в пределах 150 м, цена ±10%. " +
@@ -546,20 +638,16 @@ function card(o) {
     ${isSpot ? `<div class="spot-note"><span>👁 ${esc(SPOTLIGHT.from)} показывает эту квартиру</span><button type="button" class="spot-x" title="Скрыть подсветку">✕</button></div>` : ""}
     ${o.fresh.length ? freshNote(o) : ""}
     ${media(o)}
-      <div class="media-top"><span class="left"><span class="pill zone-${o.zone}" title="${esc(ZONE_TIP[o.zone] || "")}">${ZONE_SHORT[o.zone] || o.zone}</span>
+      <div class="media-top"><span class="left"><span class="pill zone-${o.zone}" title="${esc(ZONE_TIP[o.zone] || "")}">${ZONE_SHORT[o.zone] || o.zone}</span>${ptBadge}
         ${o.sources.length > 1 ? `<span class="pill multi" title="${esc(multiTip)}">${o.sources.length} ${plural(o.sources.length, "сайт", "сайта", "сайтов")}</span>`
           : o.manual_merged ? `<span class="pill manual" title="${esc(manualTip(o))}">${ICON.merge}вручную</span>` : ""}</span>
         <span class="marks"><button class="heart dis ${o.disliked ? "on" : ""}" title="${o.disliked ? "Скрыта — нажмите, чтобы вернуть в подборку" : "Не нравится — скрыть из подборки, таблицы, карты и дашборда. Сбор по ней продолжится; посмотреть и вернуть — кнопка «Скрытые»"}">${ICON.dislike}</button>
         <button class="heart ${o.liked ? "on" : ""}" title="${o.liked ? "В избранном — нажмите, чтобы убрать" : "Добавить в избранное: фильтр «Избранное» и отдельный блок на дашборде"}">${ICON.heart}</button></span></div>
       <div class="media-bottom"><div><div class="price" title="${esc(priceTip(o))}">${fmt(o.price)} ₽ ${oldPrice(o)}</div>
-        <div class="ppm" title="Цена за квадратный метр общей площади${o.priceMax > o.price ? `; на других сайтах цена до ${fmt(o.priceMax)} ₽` : ""}">${fmt(o.price_m2)} ₽/м²${o.priceMax > o.price ? ` · до ${mln(o.priceMax)} млн` : ""}</div></div>${delta(o)}</div>
+        <div class="ppm" title="${isLand ? "Цена за сотку участка" : "Цена за квадратный метр общей площади"}${o.priceMax > o.price ? `; на других сайтах цена до ${fmt(o.priceMax)} ₽` : ""}">${ppmLine}${o.priceMax > o.price ? ` · до ${mln(o.priceMax)} млн` : ""}</div></div>${delta(o)}</div>
     </div>
     <div class="body">
-      <div class="facts">
-        <div class="fact" title="Число комнат"><b>${rooms}</b><span>${o.rooms === 0 ? "" : "комнат"}</span></div>
-        <div class="fact" title="Общая площадь квартиры"><b>${o.area ?? "—"}</b><span>м² общая</span></div>
-        <div class="fact" title="Этаж квартиры / этажей в доме"><b>${o.floor ?? "?"}<small>/${o.floors ?? "?"}</small></b><span>этаж</span></div>
-      </div>
+      <div class="facts">${factsHtml}</div>
       <div class="addr" title="${o.manual_merged ? "Адрес основной карточки" : "Адрес (самый подробный из объявлений объекта)"}">${ICON.pin}<span>${esc(o.address || "адрес не указан")}</span></div>
       ${meta ? `<div class="meta" title="Жилая площадь, кухня, год постройки — со страниц объявлений">${esc(meta)}</div>` : ""}
       <div class="tags">${tags(o)}</div>
@@ -795,8 +883,10 @@ const COLS = [
     (o.fresh.includes(i) ? ` <span class="tag miss fresh" title="Добавилось в скрытую карточку после того, как вы её скрыли">новое</span>` : "")).join("<br>")],
   ["zone", "Зона", o => `<i class="zdot ${o.zone}"></i> ${ZONE_SHORT[o.zone]}`],
   ["price", "Цена", o => fmt(o.price) + (o.priceMax > o.price ? `<br><small>до ${fmt(o.priceMax)}</small>` : ""), 1],
-  ["price_m2", "₽/м²", o => fmt(o.price_m2), 1], ["rooms", "Комн.", o => o.rooms ?? "", 1],
-  ["area", "м²", o => o.area ?? "", 1], ["floor", "Этаж", o => `${o.floor ?? "?"}/${o.floors ?? "?"}`, 1],
+  ["price_m2", "₽/м²", o => (o.property_type === "land" ? (o.price_sot ? `${fmt(o.price_sot)}/сот` : "") : fmt(o.price_m2)), 1],
+  ["rooms", "Комн./тип", o => (!o.property_type || o.property_type === "flat") ? (o.rooms ?? "") : esc(propLabel(o.property_type)), 1],
+  ["area", "м² / сот.", o => o.property_type === "land" ? (o.plot_area != null ? `${fmtSot(o.plot_area)} сот` : "") : ((o.area ?? "") + (o.plot_area != null ? `<br><small>${fmtSot(o.plot_area)} сот</small>` : "")), 1],
+  ["floor", "Этаж", o => o.property_type === "land" ? "—" : (!o.property_type || o.property_type === "flat") ? `${o.floor ?? "?"}/${o.floors ?? "?"}` : `${o.floors ?? "?"} эт.`, 1],
   ["renovation", "Ремонт", o => RENO[o.renovation] || ""], ["address", "Адрес", o => (SPOTLIGHT && SPOTLIGHT.id === o.id ? `<span class="spot-tbl-tag">👁 ${esc(SPOTLIGHT.from)}</span> ` : "") + esc(o.address || "")],
   ["note", "Заметка", o => o.note ? `<span class="tbl-note" title="${esc(o.note)}">${esc(o.note)}</span>` : ""],
   ["excluded", "Отсев", o => esc(o.excluded || "")], ["first_seen", "Найдено", o => dt(o.first_seen)],
@@ -1015,10 +1105,13 @@ async function toggleMerge(id, triggerEl) {
 }
 
 function makeMap(el) {
-  const m = L.map(el, { zoomControl: true, attributionControl: true }).setView([44.49, 34.155], 13);
+  const reg = (SETTINGS && SETTINGS.region) || {};
+  const center = Array.isArray(reg.center) ? reg.center : ((SETTINGS && SETTINGS.zone && SETTINGS.zone.center) || [44.49, 34.155]);
+  const zoom = Number(reg.zoom) || 13;
+  const m = L.map(el, { zoomControl: true, attributionControl: true }).setView(center, zoom);
   L.tileLayer("/tiles/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" }).addTo(m);
   legend().addTo(m);
-  const M = { map: m, layer: L.layerGroup().addTo(m), zone: null, markers: {} };
+  const M = { map: m, layer: L.layerGroup().addTo(m), zone: null, zoneBC: null, markers: {} };
   lockControl(M).addTo(m);
   popupFollowsMouse(M);
   return M;
@@ -1081,7 +1174,13 @@ function markerPopupHtml(o) {
   const links = o.items.map(i => i.off_site
     ? `<span class="off-link" title="${esc(offTip(i, o.active))}">${SRC[i.source]} · ${fmt(i.price)} ₽ (нет на сайте)</span>`
     : `<a href="${esc(i.url)}" target="_blank" rel="noopener">${SRC[i.source]} · ${fmt(i.price)} ₽ →</a>`).join("<br>");
-  return `<b>${fmt(o.price)} ₽</b>${o.liked ? " ♥" : ""}<br>${o.rooms ?? "?"}-к, ${o.area ?? "?"} м², ${o.floor ?? "?"}/${o.floors ?? "?"} эт.<br><span style="opacity:.7">${esc(o.address)}</span><br>${links}`;
+  const pt = o.property_type || "flat";
+  const infoLine = pt === "flat"
+    ? `${o.rooms ?? "?"}-к, ${o.area ?? "?"} м², ${o.floor ?? "?"}/${o.floors ?? "?"} эт.`
+    : pt === "land"
+      ? `Участок, ${fmtSot(o.plot_area)} соток`
+      : `${esc(propLabel(pt))}, ${o.area ?? "?"} м²${o.plot_area != null ? `, ${fmtSot(o.plot_area)} сот.` : ""}`;
+  return `<b>${fmt(o.price)} ₽</b>${o.liked ? " ♥" : ""}<br>${infoLine}<br><span style="opacity:.7">${esc(o.address)}</span><br>${links}`;
 }
 
 function legend() {
@@ -1190,32 +1289,82 @@ const LOCK_ICON = {
   open: '<svg viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2.2"/><path d="M8 10.5V7.8a4 4 0 0 1 7.6-1.7"/></svg>',
 };
 const LOCK_TIP = {
-  closed: "Круг (зона A) закреплён.\nНажмите на замок, чтобы изменить круг: клик по карте переносит центр, край круга тянется мышью. Точки на карте в это время не нажимаются",
-  open: "Изменение круга: клик по карте — перенести центр, потяните край круга или белую ручку — изменить радиус.\nНажмите на замок, чтобы закрепить и сохранить круг",
+  closed: "Границы A/B/C закреплены.\nНажмите на замок, чтобы редактировать любую из трёх зон (круг или полигон).",
+  open: "Редактирование границ A/B/C.\nНажмите на замок, чтобы сохранить изменения.",
 };
-let ZE = null;  // идёт изменение круга: { M, center, radius, orig, layers, resizing, suppress }
+let ZE = null;  // идёт изменение границы: { M, zoneKey: 'A'|'B'|'C', mode: 'circle'|'polygon', center, radius, poly, orig, history, layers, resizing, suppress }
 
 const zoneColor = () => getComputedStyle(document.documentElement).getPropertyValue("--gold").trim() || "#B4873B";
+const ZONE_STYLES = {
+  A: () => ({ color: zoneColor(), weight: 2.5, dashArray: "7 6", fillColor: zoneColor(), fillOpacity: .10 }),
+  B: () => ({ color: "#3E7BFA", weight: 2, dashArray: "6 5", fillColor: "#3E7BFA", fillOpacity: .04 }),
+  C: () => ({ color: "#8A7AB8", weight: 1.8, dashArray: "4 6", fillColor: "#8A7AB8", fillOpacity: .02 }),
+};
+
+function _boundaryDef(letter) {
+  if (BOUNDARIES && BOUNDARIES.zones && BOUNDARIES.zones[letter]) return BOUNDARIES.zones[letter];
+  if (letter === "A" && SETTINGS && SETTINGS.zone) {
+    const z = SETTINGS.zone;
+    return { key: "zone_a", mode: z.mode || (z.polygon ? "polygon" : "circle"), center: z.center, radius_m: z.radius_m, polygon: z.polygon, edit_polygon: z.polygon, has_polygon_file: false };
+  }
+  return null;
+}
 
 function drawZone(M) {
-  const z = SETTINGS.zone, gold = zoneColor();
-  const sig = `${gold}|${JSON.stringify(z)}`;
+  const bA = _boundaryDef("A");
+  const showBC = SHOW_BC || (ZE && ZE.M === M);
+  const sig = `${showBC}|${zoneColor()}|${JSON.stringify(BOUNDARIES ? BOUNDARIES.zones : SETTINGS.zone)}`;
   if (M.zone && M._zoneSig === sig) return;
-  if (M.zone) { M.zone.remove(); M._zoneSig = null; }
-  const style = { color: gold, weight: 2.5, dashArray: "7 6", fillColor: gold, fillOpacity: .10 };
-  M.zone = (z.polygon ? L.polygon(z.polygon, style) : L.circle(z.center, { radius: z.radius_m, ...style })).addTo(M.map);
+  if (M.zone) { M.zone.remove(); M.zone = null; }
+  if (M.zoneBC) { M.zoneBC.remove(); M.zoneBC = null; }
+  M._zoneSig = null;
+
+  const bcGroup = L.layerGroup();
+  if (showBC) {
+    for (const l of ["C", "B"]) {
+      if (ZE && ZE.M === M && ZE.zoneKey === l) continue;
+      const bd = _boundaryDef(l);
+      if (!bd) continue;
+      const st = ZONE_STYLES[l]();
+      if (bd.mode === "polygon" && Array.isArray(bd.polygon) && bd.polygon.length >= 3) {
+        L.polygon(bd.polygon, { ...st, interactive: false }).addTo(bcGroup);
+      } else if (bd.center && bd.radius_m) {
+        L.circle(bd.center, { radius: bd.radius_m, ...st, interactive: false }).addTo(bcGroup);
+      }
+    }
+    bcGroup.addTo(M.map);
+    M.zoneBC = bcGroup;
+  }
+
+  if (bA && !(ZE && ZE.M === M && ZE.zoneKey === "A")) {
+    const st = ZONE_STYLES.A();
+    M.zone = (bA.mode === "polygon" && Array.isArray(bA.polygon) && bA.polygon.length >= 3)
+      ? L.polygon(bA.polygon, { ...st, interactive: false }).addTo(M.map)
+      : L.circle(bA.center, { radius: bA.radius_m, ...st, interactive: false }).addTo(M.map);
+  }
   M._zoneSig = sig;
+  const bcBtn = M.lockBox && M.lockBox.querySelector(".zone-bc-btn");
+  if (bcBtn) bcBtn.classList.toggle("on", SHOW_BC);
 }
 
 function lockControl(M) {
   const c = L.control({ position: "topright" });
   c.onAdd = () => {
     const box = L.DomUtil.create("div", "zone-ctl");
-    box.innerHTML = `<div class="leaflet-bar"><a href="#" role="button" class="zone-lock" title="${esc(LOCK_TIP.closed)}">${LOCK_ICON.closed}</a></div>
+    box.innerHTML = `<div class="leaflet-bar" style="display:flex;gap:0">
+        <a href="#" role="button" class="zone-bc-btn${SHOW_BC ? " on" : ""}" title="Показать/скрыть границы города (B) и пригородов (C)">B/C</a>
+        <a href="#" role="button" class="zone-lock" title="${esc(LOCK_TIP.closed)}">${LOCK_ICON.closed}</a>
+      </div>
       <div class="zone-edit hidden"></div>`;
     L.DomEvent.disableClickPropagation(box);
     L.DomEvent.disableScrollPropagation(box);
     box.querySelector(".zone-lock").addEventListener("click", e => { e.preventDefault(); toggleZoneEdit(M); });
+    box.querySelector(".zone-bc-btn").addEventListener("click", e => {
+      e.preventDefault();
+      SHOW_BC = !SHOW_BC;
+      store.set("rw.showBC", SHOW_BC ? "1" : "0");
+      for (const mp of [MAIN, SIDE]) { if (mp) { mp._zoneSig = null; drawZone(mp); } }
+    });
     M.lockBox = box;
     return box;
   };
@@ -1226,53 +1375,230 @@ function lockControl(M) {
 function eastOf(c, r) {
   return L.latLng(c.lat, c.lng + r / (111320 * Math.cos(c.lat * Math.PI / 180)));
 }
+function _circleToPolyJs(center, radiusM, segments = 16) {
+  const lat = Array.isArray(center) ? center[0] : center.lat;
+  const lng = Array.isArray(center) ? center[1] : center.lng;
+  const cosLat = Math.max(0.1, Math.cos(lat * Math.PI / 180));
+  const out = [];
+  for (let i = 0; i < segments; i++) {
+    const a = (2 * Math.PI * i) / segments;
+    out.push([
+      +(lat + (radiusM * Math.sin(a)) / 110540).toFixed(6),
+      +(lng + (radiusM * Math.cos(a)) / (111320 * cosLat)).toFixed(6),
+    ]);
+  }
+  return out;
+}
+function _clonePoly(p) { return (p || []).map(pt => [pt[0], pt[1]]); }
+function _ptInPoly(lat, lon, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const yi = poly[i][0], xi = poly[i][1], yj = poly[j][0], xj = poly[j][1];
+    if ((yi > lat) !== (yj > lat) && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+function _simplifyPolyJs(pts, tolM = 120) {
+  if (!pts || pts.length <= 4) return _clonePoly(pts);
+  const step = Math.max(1, Math.ceil(pts.length / 28));
+  const out = [];
+  for (let i = 0; i < pts.length; i += step) out.push([+pts[i][0].toFixed(6), +pts[i][1].toFixed(6)]);
+  return out.length >= 3 ? out : _clonePoly(pts.slice(0, 3));
+}
+function _zeColor(letter) { return letter === "B" ? "#3E7BFA" : letter === "C" ? "#8A7AB8" : zoneColor(); }
+function _zeMaxR(letter) { return letter === "A" ? 50000 : 150000; }
 
-function toggleZoneEdit(M) {
-  if (ZE && ZE.M === M) return finishZoneEdit();
+function _zeClearLayers() {
+  if (!ZE || !ZE.layerGroup) return;
+  ZE.layerGroup.clearLayers();
+  ZE.layers = {};
+}
+
+function _zePushUndo() {
+  if (!ZE) return;
+  ZE.history.push(_clonePoly(ZE.poly));
+  if (ZE.history.length > 30) ZE.history.shift();
+}
+
+function _zeRenderActiveGeometry() {
+  if (!ZE) return;
+  _zeClearLayers();
+  const col = _zeColor(ZE.zoneKey);
+  if (ZE.mode === "circle") {
+    const circle = L.circle(ZE.center, { radius: ZE.radius, interactive: false, color: col, weight: 3, fillColor: col, fillOpacity: .16 }).addTo(ZE.layerGroup);
+    const dot = L.circleMarker(ZE.center, { radius: 5, interactive: false, color: "#fff", weight: 2, fillColor: col, fillOpacity: 1 }).addTo(ZE.layerGroup);
+    const handle = L.marker(eastOf(ZE.center, ZE.radius), {
+      draggable: true, keyboard: false, title: "Потяните, чтобы изменить радиус",
+      icon: L.divIcon({ className: "zone-handle", iconSize: [18, 18], iconAnchor: [9, 9] }),
+    }).addTo(ZE.layerGroup);
+    ZE.layers = { circle, dot, handle };
+    handle.on("drag", () => { ZE.radius = Math.max(50, Math.min(_zeMaxR(ZE.zoneKey), ZE.center.distanceTo(handle.getLatLng()))); circle.setRadius(ZE.radius); _zeRenderPanel(); });
+    handle.on("dragend", () => { ZE.suppressUntil = Date.now() + 180; handle.setLatLng(eastOf(ZE.center, ZE.radius)); _zeRenderPanel(); });
+  } else {
+    if (ZE.poly.length >= 3) {
+      L.polygon(ZE.poly, { interactive: false, color: col, weight: 2.8, fillColor: col, fillOpacity: .14 }).addTo(ZE.layerGroup);
+    } else if (ZE.poly.length >= 2) {
+      L.polyline(ZE.poly, { interactive: false, color: col, weight: 2.5, dashArray: "5 5" }).addTo(ZE.layerGroup);
+    }
+    const vCls = ZE.zoneKey === "B" ? "poly-vtx zB" : ZE.zoneKey === "C" ? "poly-vtx zC" : "poly-vtx";
+    ZE.poly.forEach((pt, idx) => {
+      const mk = L.marker(pt, {
+        draggable: true, keyboard: false,
+        title: `Вершина ${idx + 1}. Тяните, чтобы сдвинуть; ПКМ или Shift+клик — удалить`,
+        icon: L.divIcon({ className: vCls, iconSize: [14, 14], iconAnchor: [7, 7] }),
+      }).addTo(ZE.layerGroup);
+      mk.on("dragstart", () => _zePushUndo());
+      mk.on("drag", () => {
+        const ll = mk.getLatLng();
+        ZE.poly[idx] = [+ll.lat.toFixed(6), +ll.lng.toFixed(6)];
+        _zeRedrawPolyShapeOnly();
+      });
+      mk.on("dragend", () => { ZE.suppressUntil = Date.now() + 180; _zeRenderActiveGeometry(); _zeRenderPanel(); });
+      mk.on("contextmenu", ev => {
+        L.DomEvent.stop(ev);
+        if (ZE.poly.length <= 3) return toast("warn", "Минимум 3 точки", "Нельзя удалить вершину: полигон должен иметь хотя бы 3 угла");
+        _zePushUndo();
+        ZE.poly.splice(idx, 1);
+        _zeRenderActiveGeometry();
+        _zeRenderPanel();
+      });
+      mk.on("click", ev => {
+        if (ev.originalEvent && ev.originalEvent.shiftKey) {
+          L.DomEvent.stop(ev);
+          if (ZE.poly.length <= 3) return toast("warn", "Минимум 3 точки", "Полигон должен иметь хотя бы 3 угла");
+          _zePushUndo();
+          ZE.poly.splice(idx, 1);
+          _zeRenderActiveGeometry();
+          _zeRenderPanel();
+        }
+      });
+    });
+    if (ZE.poly.length >= 2) {
+      const n = ZE.poly.length >= 3 ? ZE.poly.length : ZE.poly.length - 1;
+      for (let i = 0; i < n; i++) {
+        const a = ZE.poly[i], b = ZE.poly[(i + 1) % ZE.poly.length];
+        const mid = [+(0.5 * (a[0] + b[0])).toFixed(6), +(0.5 * (a[1] + b[1])).toFixed(6)];
+        const mm = L.marker(mid, {
+          draggable: true, keyboard: false, title: "Потяните или кликните — добавить и сдвинуть вершину",
+          icon: L.divIcon({ className: "poly-mid", iconSize: [14, 14], iconAnchor: [7, 7] }),
+        }).addTo(ZE.layerGroup);
+        let insIdx = -1;
+        mm.on("dragstart", () => {
+          _zePushUndo();
+          insIdx = i + 1;
+          ZE.poly.splice(insIdx, 0, [...mid]);
+          ZE.suppressUntil = Date.now() + 200;
+          mm.getElement()?.classList.add("dragging-vtx");
+          _zeRedrawPolyShapeOnly();
+        });
+        mm.on("drag", () => {
+          if (insIdx < 0) return;
+          const ll = mm.getLatLng();
+          ZE.poly[insIdx] = [+ll.lat.toFixed(6), +ll.lng.toFixed(6)];
+          _zeRedrawPolyShapeOnly();
+        });
+        mm.on("dragend", () => {
+          if (insIdx >= 0) {
+            const ll = mm.getLatLng();
+            ZE.poly[insIdx] = [+ll.lat.toFixed(6), +ll.lng.toFixed(6)];
+            insIdx = -1;
+          }
+          ZE.suppressUntil = Date.now() + 200;
+          _zeRenderActiveGeometry();
+          _zeRenderPanel();
+        });
+        mm.on("click", ev => {
+          L.DomEvent.stop(ev);
+          if (insIdx >= 0 || Date.now() < (ZE.suppressUntil || 0)) return;
+          ZE.suppressUntil = Date.now() + 150;
+          _zePushUndo();
+          ZE.poly.splice(i + 1, 0, mid);
+          _zeRenderActiveGeometry();
+          _zeRenderPanel();
+        });
+      }
+    }
+  }
+}
+
+function _zeRedrawPolyShapeOnly() {
+  if (!ZE || ZE.mode !== "polygon") return;
+  const col = _zeColor(ZE.zoneKey);
+  if (ZE._livePoly) ZE.layerGroup.removeLayer(ZE._livePoly);
+  ZE._livePoly = ZE.poly.length >= 3
+    ? L.polygon(ZE.poly, { interactive: false, color: col, weight: 2.8, fillColor: col, fillOpacity: .14 }).addTo(ZE.layerGroup)
+    : null;
+  if (ZE._livePoly) ZE._livePoly.bringToBack();
+}
+
+function _zeLoadZone(letter) {
+  const bd = _boundaryDef(letter) || { mode: "circle", center: [44.49, 34.155], radius_m: letter === "A" ? 1035 : letter === "B" ? 3500 : 20000, polygon: null, edit_polygon: null, has_polygon_file: false };
+  const c = Array.isArray(bd.center) ? L.latLng(bd.center) : L.latLng(44.49, 34.155);
+  const r = Number(bd.radius_m) || (letter === "A" ? 1035 : letter === "B" ? 3500 : 20000);
+  const p = _clonePoly(bd.edit_polygon || bd.polygon || []);
+  ZE.zoneKey = letter;
+  ZE.mode = bd.mode === "polygon" ? "polygon" : "circle";
+  ZE.center = c;
+  ZE.radius = r;
+  ZE.poly = p;
+  ZE.history = [];
+  ZE.hasOsm = !!bd.has_polygon_file;
+  ZE.orig = { mode: ZE.mode, center: c, radius: r, poly: _clonePoly(p) };
+  ZE.M._zoneSig = null;
+  drawZone(ZE.M);
+  _zeRenderActiveGeometry();
+  _zeRenderPanel();
+}
+
+function toggleZoneEdit(M, initialZone = "A") {
+  if (ZE && ZE.M === M && initialZone === ZE.zoneKey) return finishZoneEdit();
   if (ZE) endZoneEdit();
   if (Object.values(lastStates).includes("running"))
-    return toast("warn", "Идёт сбор данных", "Круг можно изменить после окончания сбора: зоны пересчитываются по всей базе");
-  if (SETTINGS.zone.polygon) return toast("warn", "Зона задана многоугольником", "Изменить на карте можно только круг");
-  const z = SETTINGS.zone, gold = zoneColor(), map = M.map;
-  const center = L.latLng(z.center);
-  ZE = { M, center, radius: z.radius_m, orig: { center, radius: z.radius_m }, resizing: false, suppress: false };
+    return toast("warn", "Идёт сбор данных", "Границы можно изменить после окончания сбора: зоны пересчитываются по всей базе");
+  const map = M.map;
+  ZE = { M, zoneKey: initialZone, mode: "circle", center: L.latLng(44.49, 34.155), radius: 1035, poly: [], orig: {}, history: [], layers: {}, resizing: false, suppressUntil: 0, layerGroup: L.layerGroup().addTo(map), _livePoly: null };
   map.closePopup();
-  if (M.zone) { M.zone.remove(); M._zoneSig = null; }
-  const circle = L.circle(center, { radius: ZE.radius, interactive: false, color: gold, weight: 3, fillColor: gold, fillOpacity: .16 }).addTo(map);
-  const dot = L.circleMarker(center, { radius: 5, interactive: false, color: "#fff", weight: 2, fillColor: gold, fillOpacity: 1 }).addTo(map);
-  const handle = L.marker(eastOf(center, ZE.radius), {
-    draggable: true, keyboard: false, title: "Потяните, чтобы изменить радиус",
-    icon: L.divIcon({ className: "zone-handle", iconSize: [18, 18], iconAnchor: [9, 9] }),
-  }).addTo(map);
-  ZE.layers = { circle, dot, handle };
-  handle.on("drag", () => setZoneRadius(ZE.center.distanceTo(handle.getLatLng()), false));
-  handle.on("dragend", () => { ZE.suppress = true; setZoneRadius(ZE.radius, true); });
-  // край круга: рядом с окружностью курсор меняется, и её можно тянуть
+
   ZE.onMove = e => {
+    if (!ZE || ZE.mode !== "circle") return;
     const near = edgeDistance(e.containerPoint) < 9;
-    if (ZE.resizing) setZoneRadius(ZE.center.distanceTo(e.latlng), true);
+    if (ZE.resizing) {
+      ZE.radius = Math.max(50, Math.min(_zeMaxR(ZE.zoneKey), ZE.center.distanceTo(e.latlng)));
+      if (ZE.layers.circle) ZE.layers.circle.setRadius(ZE.radius);
+      if (ZE.layers.handle) ZE.layers.handle.setLatLng(eastOf(ZE.center, ZE.radius));
+      _zeRenderPanel();
+    }
     map.getContainer().classList.toggle("zone-near-edge", near || ZE.resizing);
   };
   ZE.onDown = e => {
-    if (edgeDistance(e.containerPoint) >= 9) return;
+    if (!ZE || ZE.mode !== "circle" || edgeDistance(e.containerPoint) >= 9) return;
     ZE.resizing = true;
     map.dragging.disable();
   };
   ZE.onUp = () => {
     if (!ZE || !ZE.resizing) return;
     ZE.resizing = false;
-    ZE.suppress = true;
+    ZE.suppressUntil = Date.now() + 180;
     map.dragging.enable();
   };
   ZE.onClick = e => {
-    if (ZE.suppress) { ZE.suppress = false; return; }
-    ZE.center = e.latlng;
-    circle.setLatLng(e.latlng);
-    dot.setLatLng(e.latlng);
-    setZoneRadius(ZE.radius, true);
+    if (!ZE) return;
+    if (Date.now() < (ZE.suppressUntil || 0)) return;
+    if (ZE.mode === "circle") {
+      ZE.center = e.latlng;
+      if (ZE.layers.circle) ZE.layers.circle.setLatLng(e.latlng);
+      if (ZE.layers.dot) ZE.layers.dot.setLatLng(e.latlng);
+      if (ZE.layers.handle) ZE.layers.handle.setLatLng(eastOf(e.latlng, ZE.radius));
+      _zeRenderPanel();
+    } else if (ZE.poly.length < 3) {
+      _zePushUndo();
+      ZE.poly.push([+e.latlng.lat.toFixed(6), +e.latlng.lng.toFixed(6)]);
+      _zeRenderActiveGeometry();
+      _zeRenderPanel();
+    }
   };
   map.on("mousemove", ZE.onMove).on("mousedown", ZE.onDown).on("mouseup", ZE.onUp).on("click", ZE.onClick);
-  map.doubleClickZoom.disable();  // двойной клик не должен приближать карту, пока клик переносит круг
+  map.doubleClickZoom.disable();
   document.addEventListener("mouseup", ZE.onUp);
   map.getContainer().classList.add("zone-editing");
   const lock = M.lockBox.querySelector(".zone-lock");
@@ -1280,7 +1606,7 @@ function toggleZoneEdit(M) {
   lock.title = LOCK_TIP.open;
   lock.classList.add("open");
   M.lockBox.querySelector(".zone-edit").classList.remove("hidden");
-  setZoneRadius(ZE.radius, true);
+  _zeLoadZone(initialZone);
 }
 
 // Расстояние в пикселях от точки экрана до окружности круга
@@ -1290,25 +1616,75 @@ function edgeDistance(pt) {
 }
 
 function setZoneRadius(r, moveHandle) {
-  ZE.radius = Math.max(50, Math.min(50000, r));
-  ZE.layers.circle.setRadius(ZE.radius);
-  if (moveHandle) ZE.layers.handle.setLatLng(eastOf(ZE.center, ZE.radius));
-  const moved = ZE.orig.center.distanceTo(ZE.center);
-  ZE.M.lockBox.querySelector(".zone-edit").innerHTML = `
-    <div class="ze-row"><span>Радиус</span><b>${fmt(Math.round(ZE.radius))} м</b></div>
-    <div class="ze-row"><span>Центр</span><b>${ZE.center.lat.toFixed(5)}, ${ZE.center.lng.toFixed(5)}</b></div>
-    ${moved >= 1 || Math.round(ZE.radius) !== ZE.orig.radius ? `<div class="ze-diff">было: ${fmt(ZE.orig.radius)} м${moved >= 1 ? `, центр сдвинут на ${fmt(Math.round(moved))} м` : ""}</div>` : ""}
-    <div class="ze-hint">Клик по карте — перенести центр. Тяните край круга или белую ручку — радиус.</div>
-    <div class="ze-acts"><button class="btn-sec sm" data-ze="cancel" title="Вернуть круг как был и закрыть замок">Отменить</button>
-      <button class="btn-pri sm" data-ze="save" title="Закрыть замок и сохранить круг">${ICON.ok}Готово</button></div>`;
-  ZE.M.lockBox.querySelector('[data-ze="cancel"]').onclick = () => { endZoneEdit(); };
-  ZE.M.lockBox.querySelector('[data-ze="save"]').onclick = () => finishZoneEdit();
+  ZE.radius = Math.max(50, Math.min(_zeMaxR(ZE.zoneKey), r));
+  if (ZE.layers.circle) ZE.layers.circle.setRadius(ZE.radius);
+  if (moveHandle && ZE.layers.handle) ZE.layers.handle.setLatLng(eastOf(ZE.center, ZE.radius));
+  _zeRenderPanel();
+}
+
+function _zeRenderPanel() {
+  if (!ZE) return;
+  const box = ZE.M.lockBox.querySelector(".zone-edit");
+  const tabs = [["A", "Зона A"], ["B", "Город B"], ["C", "Приг. C"]]
+    .map(([k, lbl]) => `<button type="button" class="${ZE.zoneKey === k ? "on" : ""}" data-zt="${k}">${lbl}</button>`).join("");
+  const modes = `<button type="button" class="${ZE.mode === "circle" ? "on" : ""}" data-zm="circle">○ Круг</button>
+    <button type="button" class="${ZE.mode === "polygon" ? "on" : ""}" data-zm="polygon">⬠ Полигон</button>`;
+  const body = ZE.mode === "circle"
+    ? `<div class="ze-row"><span>Радиус</span><b>${fmt(Math.round(ZE.radius))} м</b></div>
+       <div class="ze-row"><span>Центр</span><b>${ZE.center.lat.toFixed(5)}, ${ZE.center.lng.toFixed(5)}</b></div>
+       <div class="zone-poly-tools"><button type="button" data-zp="c2p">Круг → Полигон</button></div>
+       <div class="ze-hint">Клик по карте — центр. Тяните край круга или белую ручку — радиус.</div>`
+    : `<div class="ze-row"><span>Вершин</span><b>${ZE.poly.length}</b></div>
+       <div class="zone-poly-tools">
+         <button type="button" data-zp="undo" ${ZE.history.length ? "" : "disabled"}>Назад</button>
+         <button type="button" data-zp="simp" ${ZE.poly.length > 6 ? "" : "disabled"}>Упростить</button>
+         <button type="button" data-zp="clear">Очистить</button>
+         ${ZE.hasOsm ? `<button type="button" data-zp="osm">Сброс OSM</button>` : ""}
+       </div>
+       <div class="ze-hint">${ZE.poly.length < 3 ? "Кликните по карте минимум 3 раза." : "Тяните вершины; пунктир на ребре — добавить; ПКМ/Shift+клик — удалить."}</div>`;
+
+  box.innerHTML = `<div class="zone-tabs">${tabs}</div><div class="zone-mode-seg">${modes}</div>${body}
+    <div class="ze-acts"><button type="button" class="btn-sec sm" data-ze="cancel">Отменить</button>
+      <button type="button" class="btn-pri sm" data-ze="save">${ICON.ok}Готово</button></div>`;
+
+  box.querySelectorAll("[data-zt]").forEach(b => b.onclick = () => _zeLoadZone(b.dataset.zt));
+  box.querySelectorAll("[data-zm]").forEach(b => b.onclick = () => {
+    const next = b.dataset.zm;
+    if (next === ZE.mode) return;
+    ZE.mode = next;
+    if (next === "polygon" && ZE.poly.length < 3) {
+      ZE.poly = _circleToPolyJs(ZE.center, ZE.radius, 16);
+    }
+    _zeRenderActiveGeometry();
+    _zeRenderPanel();
+  });
+  const c2p = box.querySelector('[data-zp="c2p"]');
+  if (c2p) c2p.onclick = () => { ZE.mode = "polygon"; ZE.poly = _circleToPolyJs(ZE.center, ZE.radius, 16); _zeRenderActiveGeometry(); _zeRenderPanel(); };
+  const undo = box.querySelector('[data-zp="undo"]');
+  if (undo) undo.onclick = () => { if (ZE.history.length) { ZE.poly = ZE.history.pop(); _zeRenderActiveGeometry(); _zeRenderPanel(); } };
+  const simp = box.querySelector('[data-zp="simp"]');
+  if (simp) simp.onclick = () => { _zePushUndo(); ZE.poly = _simplifyPolyJs(ZE.poly); _zeRenderActiveGeometry(); _zeRenderPanel(); };
+  const clr = box.querySelector('[data-zp="clear"]');
+  if (clr) clr.onclick = () => { _zePushUndo(); ZE.poly = []; _zeRenderActiveGeometry(); _zeRenderPanel(); };
+  const osm = box.querySelector('[data-zp="osm"]');
+  if (osm) osm.onclick = async () => {
+    try {
+      const r = await post("/api/region/boundary", { zone: ZE.zoneKey, reset_osm: true });
+      BOUNDARIES = r.boundaries;
+      await loadSettings();
+      await loadData();
+      _zeLoadZone(ZE.zoneKey);
+      toast("ok", `Зона ${ZE.zoneKey} сброшена`, "Восстановлена исходная граница OSM");
+    } catch (e) { toast("warn", "Не удалось сбросить", e.message); }
+  };
+  box.querySelector('[data-ze="cancel"]').onclick = () => endZoneEdit();
+  box.querySelector('[data-ze="save"]').onclick = () => finishZoneEdit();
 }
 
 function endZoneEdit() {
   if (!ZE) return;
-  const { M, layers } = ZE, map = M.map;
-  Object.values(layers).forEach(l => l.remove());
+  const { M, layerGroup } = ZE, map = M.map;
+  if (layerGroup) layerGroup.remove();
   map.off("mousemove", ZE.onMove).off("mousedown", ZE.onDown).off("mouseup", ZE.onUp).off("click", ZE.onClick);
   document.removeEventListener("mouseup", ZE.onUp);
   map.dragging.enable();
@@ -1320,43 +1696,57 @@ function endZoneEdit() {
   lock.classList.remove("open");
   M.lockBox.querySelector(".zone-edit").classList.add("hidden");
   ZE = null;
+  M._zoneSig = null;
   drawZone(M);
 }
 
 function finishZoneEdit() {
-  const { center, radius, orig } = ZE;
-  const moved = orig.center.distanceTo(center), r = Math.round(radius);
-  if (moved < 1 && r === orig.radius) return endZoneEdit();  // ничего не изменилось
-  // какие квартиры (с координатами) войдут в круг и выйдут из него
-  const inside = (o, c, rad) => L.latLng(o.lat, o.lon).distanceTo(c) <= rad;
+  const { zoneKey, mode, center, radius, poly, orig } = ZE;
+  if (mode === "polygon" && poly.length < 3) {
+    return toast("warn", "Нужно минимум 3 точки", "Добавьте вершины полигона или переключитесь на круг");
+  }
+  const r = Math.round(radius);
+  const unchanged = mode === orig.mode && (mode === "circle"
+    ? (orig.center.distanceTo(center) < 1 && r === Math.round(orig.radius))
+    : (JSON.stringify(poly) === JSON.stringify(orig.poly)));
+  if (unchanged) return endZoneEdit();
+
   const objs = OBJS.filter(o => o.active && o.lat != null);
-  const inN = objs.filter(o => !inside(o, orig.center, orig.radius) && inside(o, center, r)).length;
-  const outN = objs.filter(o => inside(o, orig.center, orig.radius) && !inside(o, center, r)).length;
-  const nowIn = objs.filter(o => inside(o, center, r)).length;
+  const inShape = (o, m, c, rad, pl) => m === "polygon"
+    ? (pl.length >= 3 && _ptInPoly(o.lat, o.lon, pl))
+    : (L.latLng(o.lat, o.lon).distanceTo(c) <= rad);
+  const inN = objs.filter(o => !inShape(o, orig.mode, orig.center, orig.radius, orig.poly) && inShape(o, mode, center, r, poly)).length;
+  const outN = objs.filter(o => inShape(o, orig.mode, orig.center, orig.radius, orig.poly) && !inShape(o, mode, center, r, poly)).length;
+  const desc = mode === "circle" ? `круг, радиус <b>${fmt(r)} м</b>` : `полигон, <b>${poly.length}</b> вершин`;
+
   $("#modalBody").innerHTML = `<div class="confirm">
-      <h3>Сохранить новый круг?</h3>
-      <p>${moved >= 1 ? `Центр сдвинут на <b>${fmt(Math.round(moved))} м</b>. ` : ""}Радиус ${fmt(orig.radius)} → <b>${fmt(r)} м</b>.</p>
-      <p>В круг войдут <b class="good">${inN}</b> ${plural(inN, "квартира", "квартиры", "квартир")}, выйдут <b class="bad">${outN}</b>; всего в круге будет ${nowIn} (по квартирам в продаже с координатами).</p>
-      <p class="meta">Зоны всех объявлений, подборка, карта, дашборд и история графиков пересчитаются под новый круг. Это займёт несколько секунд.</p>
-      <div class="confirm-acts"><button class="btn-sec" data-c="back">Продолжить изменять</button><button class="btn-sec" data-c="revert">Вернуть как было</button>
-        <button class="btn-pri" data-c="save">${ICON.ok}Сохранить круг</button></div></div>`;
+      <h3>Сохранить границу зоны ${zoneKey}?</h3>
+      <p>Новый контур: ${desc}.</p>
+      <p>В зону войдут <b class="good">${inN}</b> ${plural(inN, "квартира", "квартиры", "квартир")}, выйдут <b class="bad">${outN}</b> (по активным с координатами).</p>
+      <p class="meta">Зоны объявлений, подборка, карта, дашборд и история графиков пересчитаются.</p>
+      <div class="confirm-acts"><button class="btn-sec" data-c="back">Продолжить</button><button class="btn-sec" data-c="revert">Отменить</button>
+        <button class="btn-pri" data-c="save">${ICON.ok}Сохранить зону ${zoneKey}</button></div></div>`;
   $("#modal").classList.remove("hidden");
   $('#modalBody [data-c="back"]').onclick = closeModal;
   $('#modalBody [data-c="revert"]').onclick = () => { closeModal(); endZoneEdit(); };
   $('#modalBody [data-c="save"]').onclick = async () => {
     const btn = $('#modalBody [data-c="save"]');
-    btn.disabled = true;
-    btn.textContent = "Пересчитываю…";
+    btn.disabled = true; btn.textContent = "Пересчитываю…";
     try {
-      const res = await post("/api/zone", { center: [center.lat, center.lng], radius_m: r });
+      const payload = mode === "circle"
+        ? { zone: zoneKey, mode: "circle", center: [center.lat, center.lng], radius_m: r }
+        : { zone: zoneKey, mode: "polygon", polygon: poly };
+      const res = await post("/api/region/boundary", payload);
+      BOUNDARIES = res.boundaries || BOUNDARIES;
       closeModal();
       await loadSettings();
       endZoneEdit();
       await loadData();
-      toast("ok", "Круг сохранён", `В круг вошло ${res.moved_in}, вышло ${res.moved_out} объявлений. История рынка пересчитана (${res.snapshots} ${plural(res.snapshots, "проверка", "проверки", "проверок")})`);
+      if (view === "settings") renderSettings();
+      toast("ok", `Зона ${zoneKey} сохранена`, `Вошло ${res.moved_in}, вышло ${res.moved_out} объявлений. Снимки пересчитаны (${res.snapshots})`);
     } catch (e) {
       closeModal();
-      toast("warn", "Круг не сохранён", e.message);
+      toast("warn", "Граница не сохранена", e.message);
     }
   };
 }
@@ -1509,11 +1899,13 @@ async function renderSettings() {
   const modeHint = "<b>авто</b> — сначала быстрый HTTP-запрос с отпечатком Chrome; если сайт блокирует, сам переходит на скрытый браузер. " +
     "<b>только HTTP</b> — быстрее, но при блокировке сбор остановится. <b>только браузер</b> — медленнее, но надёжнее на строгих сайтах.";
   $("#view-settings").innerHTML = `<div class="settings">
-    <div class="s-card s-params"><h3>Параметры поиска</h3><p class="hint">Передаются сайтам при сборе и используются для отсева. После сохранения вся база пересчитывается сразу; новые границы поиска на сайтах — при следующем сборе.</p>
-      ${field("Комнаты", `<input type="text" id="sRooms" value="${f.rooms.join(", ")}">`, "Через запятую. Студия — 0. Объявления с другим числом комнат отсеиваются с причиной «комнат: N».")}
-      ${field("Площадь от, м²", `<input type="number" id="sArea" value="${f.area_min}">`, "Минимальная общая площадь. Меньшие — отсев «площадь».")}
-      ${field("Цена от, ₽", `<input type="number" id="sPmin" value="${f.price_min}">`, "Нижняя граница цены. Передаётся сайтам; Яндекс иногда подмешивает «похожие» дешевле — они отсеиваются.")}
-      ${field("Цена до, ₽", `<input type="number" id="sPmax" value="${f.price_max}">`, "Верхняя граница цены.")}
+    <div class="s-card s-params"><h3>Параметры поиска</h3><p class="hint">Передаются сайтам при сборе и используются для отсева. Пустое поле означает <b>без ограничений</b>. После сохранения вся база пересчитывается сразу.</p>
+      ${field("Типы недвижимости", `<div class="prop-checks" id="sPropTypes">${PROP_ORDER.map(k => `<label class="prop-pill"><input type="checkbox" name="sPropType" value="${k}" ${(f.property_types || ["flat"]).includes(k) ? "checked" : ""}><span>${PROP_TYPES[k].label}</span></label>`).join("")}</div>`, "Выберите один или несколько типов. Сайты будут искаться по всем отмеченным категориям.")}
+      ${field("Комнаты (для квартир)", `<input type="text" id="sRooms" value="${(f.rooms || []).join(", ")}" placeholder="без ограничений">`, "Через запятую. Студия — 0. Пусто — любые комнаты.")}
+      ${field("Площадь от / до, м²", `<span class="pair"><input type="number" id="sArea" value="${f.area_min ?? ""}" placeholder="без ограничений"><i>—</i><input type="number" id="sAreaMax" value="${f.area_max ?? ""}" placeholder="без ограничений"></span>`, "Общая площадь квартиры или дома. Пусто — без ограничений. Для участков не применяется.")}
+      ${field("Участок от / до, соток", `<span class="pair"><input type="number" step="0.5" id="sPlotMin" value="${f.plot_area_min ?? ""}" placeholder="без ограничений"><i>—</i><input type="number" step="0.5" id="sPlotMax" value="${f.plot_area_max ?? ""}" placeholder="без ограничений"></span>`, "Площадь земельного участка в сотках (для домов, таунхаусов, дач и участков). Пусто — без ограничений.")}
+      ${field("Цена от, ₽", `<input type="number" id="sPmin" value="${f.price_min ?? ""}" placeholder="без ограничений">`, "Нижняя граница цены. Пусто — без ограничений.")}
+      ${field("Цена до, ₽", `<input type="number" id="sPmax" value="${f.price_max ?? ""}" placeholder="без ограничений">`, "Верхняя граница цены. Пусто — без ограничений.")}
       ${field("Ремонт", `<select id="sReno">
         <option value="exclude_none" ${f.renovation === "exclude_none" ? "selected" : ""}>без ремонта — отсеять</option>
         <option value="strict" ${f.renovation === "strict" ? "selected" : ""}>только указанный ремонт</option>
@@ -1523,10 +1915,23 @@ async function renderSettings() {
       ${field("Исключать доли", sw("sShare", f.exclude_share), "Категория «доля» на ЦИАН, заголовок «Доля…» на Авито, в тексте «доля», «1/2 доли», «долевая собственность».")}
       ${field("Исключать аукционы и торги", sw("sAuc", f.exclude_auction), "В тексте «аукцион», «торги», «банкротство», «конкурсный управляющий». «Торг уместен» не считается.")}
     </div>
-    <div class="s-card s-geo"><h3>Геозона «Красный круг»</h3><p class="hint">Зона A на карточках и карте. Калибровка по GeoZone_v1.jpg: Ливадийский дворец, Белая дача, «Атлантида» (точность ~50–70 м). Удобнее менять на карте: замок в правом верхнем углу карты.</p>
-      ${field("Центр — широта", `<input type="number" step="0.000001" id="zLat" value="${z.center[0]}">`, "Градусы северной широты центра круга.")}
-      ${field("Центр — долгота", `<input type="number" step="0.000001" id="zLon" value="${z.center[1]}">`, "Градусы восточной долготы центра круга.")}
-      ${field("Радиус, м", `<input type="number" id="zR" value="${z.radius_m}">`, "Объекты ближе этого расстояния к центру относятся к зоне A, остальные в городе — к B, в посёлках — к C.")}
+    <div class="s-card s-geo"><h3>Территория и зоны A/B/C</h3>
+      <p class="hint">Выберите любой город из пресетов или через OpenStreetMap. Все три границы (A, B, C) можно редактировать вручную на карте — в режиме круга или полигона.</p>
+      <div class="geo-summary" id="geoSummary">
+        <div class="geo-sum-row"><b>Город / регион:</b><span>${esc((SETTINGS.region || {}).display_name || "Ялта")}</span></div>
+        <div class="geo-sum-row"><span>A: ${esc(ZONE.A)}</span><span class="meta">${((SETTINGS.region || {}).zone_a || {}).mode === "polygon" ? "полигон" : `круг ${fmt(z.radius_m)} м`}</span></div>
+        <div class="geo-sum-row"><span>B: ${esc(ZONE.B)}</span><span class="meta">${((SETTINGS.region || {}).zone_b || {}).mode === "circle" ? "круг" : "полигон"}</span></div>
+        <div class="geo-sum-row"><span>C: ${esc(ZONE.C)}</span><span class="meta">${((SETTINGS.region || {}).zone_c || {}).mode === "circle" ? "круг" : "полигон"}</span></div>
+      </div>
+      <div class="btn-row" style="margin-bottom:10px">
+        <button type="button" class="btn-pri sm" id="btnOpenSessionMgr">⚙ Управление сессией и зонами…</button>
+        <button type="button" class="btn-sec sm" id="btnPickCity">Сменить город (каталог / OSM)…</button>
+        <button type="button" class="btn-sec sm" id="btnEditZonesMap">Редактировать A/B/C на карте</button>
+      </div>
+      ${field("Отсеивать вне внешнего контура C", sw("sFilterOutC", (SETTINGS.region || {}).filter_outside_c !== false), "Если включено, объявления за пределами внешней границы C помечаются как отсеянные (например, соседний город, подмешанный сайтом).")}
+      ${field("Центр зоны A — широта", `<input type="number" step="0.000001" id="zLat" value="${z.center[0]}">`, "Градусы северной широты центра круга A.")}
+      ${field("Центр зоны A — долгота", `<input type="number" step="0.000001" id="zLon" value="${z.center[1]}">`, "Градусы восточной долготы центра круга A.")}
+      ${field("Радиус зоны A, м", `<input type="number" id="zR" value="${z.radius_m}">`, "Объекты ближе этого расстояния к центру относятся к зоне A (в режиме круга).")}
     </div>
     <div class="s-card s-collect"><h3>Сбор данных</h3><p class="hint">Как программа забирает объявления. Пазл-капчу Авито программа проходит сама; если сайт покажет другую капчу, окно браузера появится само и прозвучит сигнал — пройдите её, сбор продолжится.</p>
       ${field("ЦИАН", modeSel("cian"), modeHint)}
@@ -1543,6 +1948,25 @@ async function renderSettings() {
         "<b>скрытое</b> — полноценное окно за пределами экрана, появляется только для капчи. <b>видимое</b> — можно наблюдать за сбором. <b>headless</b> — без окна; сайты распознают такой режим легче.")}
       ${field("Авито: проходить пазл-капчу автоматически", sw("sAutoCap", b.auto_captcha !== false),
         "Пазл с ползунком (GeeTest) программа собирает сама: находит вырез на картинке и тянет ползунок мышью, как человек. Капчу другого вида (иконки, галочка, символы) или после неудачных попыток проходит человек: окно браузера появится само, прозвучит сигнал и придёт уведомление.")}
+      <details class="site-adv-box">
+        <summary>Адреса поиска сайтов (для выбранного города)</summary>
+        <div class="site-adv-grid">
+          <div>
+            <small>ЦИАН: region / host</small>
+            <div class="url-parse-row"><input type="number" id="sCianReg" value="${s.cian.region ?? ""}" placeholder="region"><input type="text" id="sCianHost" value="${esc(s.cian.host || "www.cian.ru")}" placeholder="www.cian.ru"></div>
+            <div class="url-parse-row"><input type="text" id="sCianUrlIn" placeholder="Вставьте ссылку поиска ЦИАН для авторазбора"><button type="button" class="btn-sec sm" data-parse-url="cian">Разобрать</button></div>
+          </div>
+          <div>
+            <small>Авито: URL выдачи</small>
+            <div class="url-parse-row"><input type="text" id="sAvitoUrl" value="${esc(s.avito.search_url || "")}" placeholder="https://www.avito.ru/..."><label style="display:flex;align-items:center;gap:4px;font-size:11px;white-space:nowrap"><input type="checkbox" id="sAvitoStrict" ${s.avito.strict_prefix !== false ? "checked" : ""}>строгий город</label><button type="button" class="btn-sec sm" data-parse-url="avito">Разобрать</button></div>
+          </div>
+          <div>
+            <small>Яндекс: region_path / city_rgid</small>
+            <div class="url-parse-row"><input type="text" id="sYandexPath" value="${esc(s.yandex.region_path || "")}" placeholder="yalta"><input type="text" id="sYandexRgid" value="${esc(s.yandex.city_rgid || "")}" placeholder="rgid (необязат.)"></div>
+            <div class="url-parse-row"><input type="text" id="sYandexUrlIn" placeholder="Вставьте ссылку поиска Яндекс Недвижимости"><button type="button" class="btn-sec sm" data-parse-url="yandex">Разобрать</button></div>
+          </div>
+        </div>
+      </details>
     </div>
     <div class="s-card s-db" id="dbCard"><h3>База данных</h3><p class="hint">Объявления, фото, избранное, история цен и настройки поиска — в папке database. Перенос на другое устройство: «Экспорт» здесь → «Импорт» там.</p>
       <div class="db-stats" id="dbStats"></div>
@@ -1576,7 +2000,7 @@ async function renderSettings() {
     </div>
     <div class="s-card s-ui"><h3>Интерфейс</h3><p class="hint">Поведение окна программы. Применяется сразу — отдельно сохранять не нужно.</p>
       ${field("Сворачивать в трей по закрытию", sw("sTray", (SETTINGS.ui || {}).tray_on_close !== false),
-        "<b>Включено</b>: кнопка «Закрыть» убирает окно в трей — программа остаётся в области уведомлений, сбор и автообновление продолжаются (уведомление об этом приходит один раз за запуск). Чтобы выйти — «Выход» в меню значка в трее. <b>Выключено</b>: значка в трее нет вовсе, «Закрыть» закрывает программу, и уведомления Windows о рынке и о капче не приходят — показывает их именно значок. Кнопка «Свернуть» в обоих случаях сворачивает окно в панель задач.")}
+        "<b>Включено</b>: кнопка «Закрыть» убирает окно в трей — программа остаётся в области уведомлений, сбор и автообновление продолжаются (уведомление об этом приходит один раз при первом сворачивании). Чтобы выйти — «Выход» в меню значка в трее. <b>Выключено</b>: значка в трее нет вовсе, «Закрыть» закрывает программу, и уведомления Windows о рынке и о капче не приходят — показывает их именно значок. Кнопка «Свернуть» в обоих случаях сворачивает окно в панель задач.")}
     </div>
     <div class="s-card s-lan"><h3>Обмен и локальная сеть (LAN)</h3><p class="hint">Прямой обмен выбранными карточками, Избранным и полной базой между вашими компьютерами в одной локальной сети (без облаков и повторного сбора сайтов).</p>
       <div class="btn-row"><button type="button" class="btn-sec" id="btnOpenLan">${ICON.share}Локальная сеть и устройства…</button><span class="meta" id="sLanHint">${LAN_SUM.enabled ? (LAN_SUM.online_peers ? `Онлайн устройств: ${LAN_SUM.online_peers}` : "LAN включена, ожидание устройств") : "Доступ по сети выключен"}</span></div>
@@ -1596,6 +2020,23 @@ async function renderSettings() {
     <div class="s-actions"><button class="btn-primary" id="btnSave" title="Сохранить настройки и сразу пересчитать зоны, отсев и объединение дублей">Сохранить и пересчитать</button><span class="meta">Зоны, отсев и объединение пересчитаются сразу, параметры поиска — при следующем сборе.</span></div>
   </div>`;
   $("#btnSave").onclick = saveSettings;
+  if ($("#btnOpenSessionMgr")) $("#btnOpenSessionMgr").onclick = () => openSessionZonesModal();
+  if ($("#btnPickCity")) $("#btnPickCity").onclick = () => openCityPickerModal(async () => { await loadSettings(); recenterMaps(SETTINGS); await loadData(); renderSettings(); });
+  if ($("#btnEditZonesMap")) $("#btnEditZonesMap").onclick = () => {
+    setView("map");
+    setTimeout(() => { if (!MAIN) renderMap(OBJS); if (MAIN) toggleZoneEdit(MAIN, "A"); }, 120);
+  };
+  $$("#view-settings [data-parse-url]").forEach(btn => btn.onclick = async () => {
+    const site = btn.dataset.parseUrl;
+    const rawUrl = site === "cian" ? $("#sCianUrlIn").value : site === "avito" ? $("#sAvitoUrl").value : $("#sYandexUrlIn").value;
+    try {
+      const r = await post("/api/regions/parse-url", { site, url: rawUrl });
+      if (site === "cian") { $("#sCianReg").value = r.region; $("#sCianHost").value = r.host; }
+      if (site === "avito") { $("#sAvitoUrl").value = r.search_url; $("#sAvitoStrict").checked = !!r.strict_prefix; }
+      if (site === "yandex") { $("#sYandexPath").value = r.region_path; if (r.city_rgid) $("#sYandexRgid").value = r.city_rgid; }
+      toast("ok", "Ссылка разобрана", "Нажмите «Сохранить и пересчитать», чтобы применить");
+    } catch (e) { toast("warn", "Не удалось разобрать ссылку", e.message); }
+  });
   $("#btnExport").onclick = doExport;
   $("#btnImport").onclick = doImport;
   $("#btnImages").onclick = async () => { await post("/api/images/repair"); toast("ok", "Догружаю фото", "Прогресс — в журнале"); };
@@ -1931,12 +2372,29 @@ async function doImport() {
 
 async function saveSettings() {
   const f = SETTINGS.filters, z = SETTINGS.zone, s = SETTINGS.sites;
-  f.rooms = $("#sRooms").value.split(/[,\s]+/).map(x => parseInt(x)).filter(x => !isNaN(x));
-  f.area_min = +$("#sArea").value; f.price_min = +$("#sPmin").value; f.price_max = +$("#sPmax").value;
+  const pts = $$('#sPropTypes input[name="sPropType"]:checked').map(i => i.value);
+  f.property_types = pts.length ? pts : ["flat"];
+  f.rooms = ($("#sRooms").value || "").split(/[,\s]+/).map(x => parseInt(x, 10)).filter(x => !isNaN(x));
+  f.area_min = optNumVal("#sArea"); f.area_max = optNumVal("#sAreaMax");
+  f.plot_area_min = optNumVal("#sPlotMin"); f.plot_area_max = optNumVal("#sPlotMax");
+  f.price_min = optNumVal("#sPmin"); f.price_max = optNumVal("#sPmax");
   f.exclude_encumbrance = $("#sEnc").checked; f.exclude_share = $("#sShare").checked; f.exclude_auction = $("#sAuc").checked;
   f.renovation = $("#sReno").value;
   z.center = [+$("#zLat").value, +$("#zLon").value]; z.radius_m = +$("#zR").value;
+  if (SETTINGS.region) {
+    if ($("#sFilterOutC")) SETTINGS.region.filter_outside_c = $("#sFilterOutC").checked;
+    if (SETTINGS.region.zone_a) {
+      SETTINGS.region.zone_a.center = [...z.center];
+      SETTINGS.region.zone_a.radius_m = z.radius_m;
+    }
+  }
   $$("#view-settings select[data-site]").forEach(el => s[el.dataset.site].mode = el.value);
+  if ($("#sCianReg") && $("#sCianReg").value) s.cian.region = parseInt($("#sCianReg").value, 10) || s.cian.region;
+  if ($("#sCianHost") && $("#sCianHost").value.trim()) s.cian.host = $("#sCianHost").value.trim();
+  if ($("#sAvitoUrl") && $("#sAvitoUrl").value.trim()) s.avito.search_url = $("#sAvitoUrl").value.trim();
+  if ($("#sAvitoStrict")) s.avito.strict_prefix = $("#sAvitoStrict").checked;
+  if ($("#sYandexPath") && $("#sYandexPath").value.trim()) s.yandex.region_path = $("#sYandexPath").value.trim();
+  if ($("#sYandexRgid")) s.yandex.city_rgid = $("#sYandexRgid").value.trim();
   s.avito.max_details = +$("#sAvDet").value;
   const d0 = Math.max(1, +$("#sAvD0").value), d1 = Math.max(d0, +$("#sAvD1").value);
   s.avito.delay = [d0, d1];
@@ -1947,10 +2405,1312 @@ async function saveSettings() {
     SETTINGS.updates = { auto_check: $("#sUpdAuto").checked, interval: $("#sUpdInt").value };
   }
   SETTINGS = await post("/api/settings", SETTINGS);
+  try { BOUNDARIES = await api("/api/region/boundaries"); } catch {}
+  applyRegionLabels(SETTINGS);
   const r = await post("/api/reclassify");
   await loadData();
   renderDbInfo();
   toast("ok", "Настройки сохранены", `Пересчитано объявлений: ${r.updated}, объектов: ${r.objects}`);
+}
+
+// ---------- выбор города (пресеты / OSM) ----------
+async function openCityPickerModal(onApplied) {
+  let presets = [];
+  try { presets = (await api("/api/regions/presets")).presets || []; } catch {}
+  const curId = (SETTINGS && SETTINGS.region && SETTINGS.region.preset_id) || "";
+  $("#modalBody").innerHTML = `<div class="city-picker">
+    <h3>Выбор города или территории</h3>
+    <p class="meta">Выберите готовый город (границы + адреса сайтов) или найдите любую территорию в OpenStreetMap.</p>
+    <div class="city-grid">${presets.map(p => `<button type="button" class="city-chip${p.id === curId ? " on" : ""}" data-preset="${esc(p.id)}">${esc(p.display_name)}</button>`).join("")}</div>
+    <div class="osm-search-row">
+      <input type="text" id="osmQueryInp" placeholder="Поиск любого города в OpenStreetMap (напр. Казань, Тверь)…">
+      <button type="button" class="btn-sec sm" id="btnOsmSearch">Найти</button>
+    </div>
+    <div class="osm-results" id="osmResults"></div>
+    <div class="confirm-acts"><button type="button" class="btn-sec" data-c="close">Закрыть</button></div>
+  </div>`;
+  $("#modal").classList.remove("hidden");
+  $('#modalBody [data-c="close"]').onclick = closeModal;
+  $$("#modalBody [data-preset]").forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try {
+      const r = await post("/api/regions/osm/apply", { preset_id: b.dataset.preset });
+      BOUNDARIES = r.boundaries;
+      closeModal();
+      toast("ok", `Выбран регион: ${r.region.display_name}`, `Пересчитано объявлений: ${r.updated}`);
+      if (typeof onApplied === "function") await onApplied(r);
+    } catch (e) { toast("warn", "Не удалось сменить регион", e.message); b.disabled = false; }
+  });
+  const doSearch = async () => {
+    const q = ($("#osmQueryInp").value || "").trim();
+    const box = $("#osmResults");
+    if (!q) return;
+    box.innerHTML = `<div class="meta">Ищу в OpenStreetMap…</div>`;
+    try {
+      const res = (await api(`/api/regions/osm/search?q=${encodeURIComponent(q)}&limit=6`)).results || [];
+      if (!res.length) { box.innerHTML = `<div class="meta">Ничего не найдено</div>`; return; }
+      box.innerHTML = res.map(it => `<div class="osm-row">
+        <div class="osm-row-txt"><b>${esc(it.short_name)}</b><small>${esc(it.display_name)}</small></div>
+        <button type="button" class="btn-pri sm" data-osm-id="${it.osm_id}" data-osm-type="${esc(it.osm_type)}">Выбрать</button>
+      </div>`).join("");
+      box.querySelectorAll("[data-osm-id]").forEach(btn => btn.onclick = async () => {
+        btn.disabled = true; btn.textContent = "Загружаю…";
+        try {
+          const r = await post("/api/regions/osm/apply", { osm_id: btn.dataset.osmId, osm_type: btn.dataset.osmType });
+          BOUNDARIES = r.boundaries;
+          closeModal();
+          toast("ok", `Загружен контур OSM: ${r.region.display_name}`, "Границы A/B/C можно подправить вручную на карте");
+          if (typeof onApplied === "function") await onApplied(r);
+        } catch (e) { toast("warn", "Не удалось применить контур OSM", e.message); btn.disabled = false; btn.textContent = "Выбрать"; }
+      });
+    } catch (e) { box.innerHTML = `<div class="meta">Ошибка OSM: ${esc(e.message)}</div>`; }
+  };
+  $("#btnOsmSearch").onclick = doSearch;
+  $("#osmQueryInp").onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); doSearch(); } };
+}
+
+// ---------- мультисессии ----------
+async function loadSessions() {
+  try {
+    SESSIONS = await api("/api/sessions");
+    renderSessionSwitcher();
+  } catch {}
+}
+
+function renderSessionSwitcher() {
+  const menu = $("#sessionMenu");
+  const cur = (SESSIONS.sessions || []).find(s => s.active) || (SESSIONS.sessions || [])[0];
+  if (cur) {
+    if ($("#sessionName")) $("#sessionName").textContent = cur.name;
+    if ($("#sessionReg")) $("#sessionReg").textContent = `${cur.region_name || cur.region_summary || ""} · ${fmt(cur.listings || 0)} объявл.`;
+    if ($("#brandSub")) $("#brandSub").textContent = cur.name;
+  }
+  if (!menu) return;
+  const list = SESSIONS.sessions || [];
+  menu.innerHTML = list.map(s => `
+    <div class="session-item${s.active ? " active" : ""}" data-sid="${esc(s.id)}">
+      <div class="session-item-main">
+        <b>${esc(s.name)}</b>
+        <small>${esc(s.region_name || s.region_summary || "")} · ${fmt(s.listings || 0)} объявл. · ♥ ${fmt(s.likes || 0)}</small>
+      </div>
+      <div class="session-item-acts">
+        ${s.active ? `<button type="button" data-scfg="${esc(s.id)}" title="Управление сессией и зонами">⚙</button>` : ""}
+        <button type="button" data-sren="${esc(s.id)}" data-sname="${esc(s.name)}" title="Переименовать">✎</button>
+        ${list.length > 1 ? `<button type="button" data-sdel="${esc(s.id)}" data-sname="${esc(s.name)}" title="Удалить сессию">🗑</button>` : ""}
+      </div>
+    </div>`).join("") + `<div class="session-menu-sep"></div><button type="button" class="session-add-btn" id="btnSessMgrMenu">⚙ Настроить сессию и зоны…</button><button type="button" class="session-add-btn" id="btnNewSession">+ Новая сессия…</button>`;
+
+  menu.querySelectorAll(".session-item").forEach(el => {
+    el.onclick = async ev => {
+      if (ev.target.closest(".session-item-acts")) return;
+      menu.classList.add("hidden");
+      const sid = el.dataset.sid;
+      if (sid && sid !== SESSIONS.active_id) await switchSessionUI(sid);
+    };
+  });
+  menu.querySelectorAll("[data-scfg]").forEach(b => b.onclick = ev => {
+    ev.stopPropagation();
+    menu.classList.add("hidden");
+    openSessionZonesModal();
+  });
+  const mgrMenuBtn = $("#btnSessMgrMenu");
+  if (mgrMenuBtn) mgrMenuBtn.onclick = () => { menu.classList.add("hidden"); openSessionZonesModal(); };
+  menu.querySelectorAll("[data-sren]").forEach(b => b.onclick = async ev => {
+    ev.stopPropagation();
+    const nm = prompt("Новое название сессии:", b.dataset.sname || "");
+    if (!nm || !nm.trim()) return;
+    try {
+      SESSIONS = await post(`/api/sessions/${encodeURIComponent(b.dataset.sren)}/rename`, { name: nm.trim() });
+      await loadSettings();
+      renderSessionSwitcher();
+      toast("ok", "Сессия переименована", nm.trim());
+    } catch (e) { toast("warn", "Не удалось переименовать", e.message); }
+  });
+  menu.querySelectorAll("[data-sdel]").forEach(b => b.onclick = async ev => {
+    ev.stopPropagation();
+    if (!confirm(`Удалить сессию «${b.dataset.sname}» вместе с её базой и фото?`)) return;
+    try {
+      const r = await post(`/api/sessions/${encodeURIComponent(b.dataset.sdel)}/delete`, { delete_files: true });
+      SESSIONS = r;
+      menu.classList.add("hidden");
+      await afterSessionChanged();
+      toast("ok", "Сессия удалена", b.dataset.sname);
+    } catch (e) { toast("warn", "Не удалось удалить сессию", e.message); }
+  });
+  const addBtn = $("#btnNewSession");
+  if (addBtn) addBtn.onclick = () => { menu.classList.add("hidden"); openNewSessionModal(); };
+}
+
+async function afterSessionChanged() {
+  if (ZE) endZoneEdit();
+  MERGE_PICK = null; PICK = null; EXPORT_PICK.clear(); IMP_BATCH_ID = null;
+  await loadSettings();
+  await loadSessions();
+  recenterMaps(SETTINGS);
+  try { initAuto(); } catch {}
+  await loadData();
+  if (view === "settings") renderSettings();
+  try { const st = await api("/api/lan/status"); syncLanIndicators(st); } catch {}
+}
+
+async function switchSessionUI(sid) {
+  try {
+    SESSIONS = await post(`/api/sessions/${encodeURIComponent(sid)}/switch`, {});
+    await afterSessionChanged();
+    const cur = (SESSIONS.sessions || []).find(s => s.id === sid);
+    toast("ok", "Сессия переключена", cur ? cur.name : sid);
+  } catch (e) {
+    toast("warn", "Не удалось переключить сессию", e.message);
+  }
+}
+
+// ---------- универсальный поиск по каталогу / OSM ----------
+function _bindCatalogSearch(inputEl, dropEl, onPick, onMapFallback) {
+  let timer = null, seq = 0;
+  const close = () => { dropEl.classList.add("hidden"); };
+  const renderList = (q, rows) => {
+    const items = (rows || []).map((it, idx) => `<button type="button" class="cat-opt" data-idx="${idx}">
+      <span class="cat-opt-main"><b>${esc(it.short_name || it.display_name)}</b>${it.subject ? `<small>${esc(it.subject)}</small>` : ""}</span>
+      <span class="cat-opt-src ${it.source === "osm" ? "osm" : "cat"}">${it.source === "osm" ? "OSM" : "каталог"}</span>
+    </button>`).join("");
+    const emptyMsg = !rows?.length
+      ? `<div class="cat-empty">По запросу «${esc(q)}» ничего не нашлось.</div>` : "";
+    dropEl.innerHTML = `${items}${emptyMsg}<button type="button" class="cat-opt cat-map-fb" data-map-fb="1">🗺 Выбрать зону на карте</button>`;
+    dropEl.classList.remove("hidden");
+    dropEl.querySelectorAll("[data-idx]").forEach(btn => btn.onclick = () => {
+      close();
+      onPick(rows[+btn.dataset.idx]);
+    });
+    const fb = dropEl.querySelector("[data-map-fb]");
+    if (fb) fb.onclick = () => { close(); if (onMapFallback) onMapFallback(); };
+  };
+  const run = async () => {
+    const q = (inputEl.value || "").trim();
+    const my = ++seq;
+    if (q.length < 1) {
+      try {
+        const res = (await api("/api/regions/catalog/search?q=&osm=0&limit=10")).results || [];
+        if (my === seq) renderList("", res);
+      } catch { close(); }
+      return;
+    }
+    try {
+      const osm = q.length >= 2 ? 1 : 0;
+      const res = (await api(`/api/regions/catalog/search?q=${encodeURIComponent(q)}&osm=${osm}&limit=12`)).results || [];
+      if (my === seq) renderList(q, res);
+    } catch {
+      if (my === seq) renderList(q, []);
+    }
+  };
+  inputEl.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(run, 200); });
+  inputEl.addEventListener("focus", () => { run(); });
+  inputEl.addEventListener("keydown", e => {
+    if (e.key === "Escape") close();
+    if (e.key === "Enter") { e.preventDefault(); clearTimeout(timer); run(); }
+  });
+  return { close, searchNow: run };
+}
+
+// ---------- изолированный редактор зон A/B/C внутри модального окна ----------
+function createModalZoneEditor(containerEl, initialRegion, onChange, initialActiveZone = "A", initialTouched = null) {
+  const cloneZ = (b, defR, defC) => ({
+    label: b?.label || "",
+    short_label: b?.short_label || "",
+    mode: b?.mode === "polygon" ? "polygon" : "circle",
+    source: b?.source || "manual",
+    center: Array.isArray(b?.center) && b.center.length === 2 ? [+b.center[0], +b.center[1]] : [...defC],
+    radius_m: Number(b?.radius_m) || defR,
+    polygon: Array.isArray(b?.polygon) ? _clonePoly(b.polygon) : null,
+    osm_polygon: Array.isArray(b?.osm_polygon) && b.osm_polygon.length >= 3 ? _clonePoly(b.osm_polygon) : null,
+  });
+  const baseC = Array.isArray(initialRegion?.center) ? [+initialRegion.center[0], +initialRegion.center[1]] : [44.9521, 34.1024];
+  const state = {
+    A: cloneZ(initialRegion?.zone_a, 1500, baseC),
+    B: cloneZ(initialRegion?.zone_b, 6000, baseC),
+    C: cloneZ(initialRegion?.zone_c, 22000, baseC),
+  };
+  const touched = { A: false, B: false, C: false };
+  if (Array.isArray(initialTouched)) {
+    for (const k of initialTouched) if (k in touched) touched[k] = true;
+  }
+  const markTouched = (k = active) => { if (k in touched) touched[k] = true; };
+  let active = ["A", "B", "C"].includes(initialActiveZone) ? initialActiveZone : "A";
+  let history = [], resizing = false, suppressUntil = 0, downPt = null, downTs = 0, lastAddedKey = "", lastAddTs = 0;
+
+  containerEl.innerHTML = `<div class="wiz-map-shell">
+    <div class="wiz-map-bar">
+      <div class="zone-tabs" data-mze-tabs>
+        <button type="button" data-zt="A" class="on">Зона A</button>
+        <button type="button" data-zt="B">Город B</button>
+        <button type="button" data-zt="C">Приг. C</button>
+      </div>
+      <div class="zone-mode-seg" data-mze-modes>
+        <button type="button" data-zm="circle">○ Круг</button>
+        <button type="button" data-zm="polygon">⬠ Полигон</button>
+      </div>
+      <div class="zone-poly-tools" data-mze-tools></div>
+    </div>
+    <div class="wiz-map-canvas" data-mze-map></div>
+    <div class="wiz-map-foot" data-mze-hint></div>
+  </div>`;
+
+  const mapEl = containerEl.querySelector("[data-mze-map]");
+  const toolsEl = containerEl.querySelector("[data-mze-tools]");
+  const hintEl = containerEl.querySelector("[data-mze-hint]");
+  const map = L.map(mapEl, { zoomControl: true, attributionControl: false, doubleClickZoom: false }).setView(baseC, Number(initialRegion?.zoom) || 11);
+  L.tileLayer("/tiles/{z}/{x}/{y}.png", { maxZoom: 19 }).addTo(map);
+  const bgGroup = L.layerGroup().addTo(map);
+  const fgGroup = L.layerGroup().addTo(map);
+  let livePoly = null, activeCircle = null, activeDot = null, activeHandle = null;
+
+  const emit = () => { if (typeof onChange === "function") onChange(getRegionZones()); };
+  const colorOf = k => _zeColor(k);
+  const maxROf = k => _zeMaxR(k);
+  const pushUndo = () => {
+    const z = state[active];
+    history.push(_clonePoly(z.polygon || []));
+    if (history.length > 25) history.shift();
+  };
+  const edgeDistPx = (pt, z) => {
+    const c = L.latLng(z.center);
+    const cp = map.latLngToContainerPoint(c);
+    const ep = map.latLngToContainerPoint(eastOf(c, z.radius_m));
+    return Math.abs(pt.distanceTo(cp) - cp.distanceTo(ep));
+  };
+  const redrawLivePoly = (z, col) => {
+    if (livePoly) { fgGroup.removeLayer(livePoly); livePoly = null; }
+    const poly = z.polygon || [];
+    if (poly.length >= 3) {
+      livePoly = L.polygon(poly, { interactive: false, color: col, weight: 2.6, fillColor: col, fillOpacity: .14 }).addTo(fgGroup);
+    } else if (poly.length >= 2) {
+      livePoly = L.polyline(poly, { interactive: false, color: col, weight: 2.4, dashArray: "5 5" }).addTo(fgGroup);
+    }
+    if (livePoly) livePoly.bringToBack();
+  };
+  const addPolyPoint = latlng => {
+    const z = state[active];
+    if (z.mode !== "polygon" || (z.polygon && z.polygon.length >= 3)) return;
+    const plat = +latlng.lat.toFixed(6), plng = +latlng.lng.toFixed(6);
+    const pkey = `${plat},${plng}`;
+    const now = Date.now();
+    // Подавляем только дубль от пары mouseup+click на одном и том же клике, а не быстрые клики в разные точки
+    if (pkey === lastAddedKey && now - lastAddTs < 150) return;
+    const prev = (z.polygon || []).at(-1);
+    if (prev && now - lastAddTs < 150 && Math.abs(prev[0] - plat) < 1e-4 && Math.abs(prev[1] - plng) < 1e-4) return;
+    lastAddedKey = pkey;
+    lastAddTs = now;
+    pushUndo();
+    markTouched();
+    z.polygon = z.polygon || [];
+    z.polygon.push([plat, plng]);
+    renderLayers();
+    renderTools();
+    emit();
+  };
+
+  function renderTools() {
+    const z = state[active];
+    mapEl.classList.toggle("zone-editing", z.mode === "polygon" && (z.polygon || []).length < 3);
+    containerEl.querySelectorAll("[data-zt]").forEach(b => b.classList.toggle("on", b.dataset.zt === active));
+    containerEl.querySelectorAll("[data-zm]").forEach(b => b.classList.toggle("on", b.dataset.zm === z.mode));
+    if (z.mode === "circle") {
+      toolsEl.innerHTML = `<span class="meta">R: <b>${fmt(Math.round(z.radius_m))} м</b></span>
+        <button type="button" data-zp="c2p">Круг → Полигон</button>`;
+      hintEl.textContent = "Клик по карте — перенести центр. Тяните край круга или белую ручку — изменить радиус.";
+    } else {
+      const len = (z.polygon || []).length;
+      toolsEl.innerHTML = `<span class="meta">Вершин: <b>${len}</b></span>
+        ${len < 3 ? `<button type="button" data-zp="fromCircle">Из круга</button>` : ""}
+        <button type="button" data-zp="undo" ${history.length ? "" : "disabled"}>Назад</button>
+        <button type="button" data-zp="simp" ${len > 6 ? "" : "disabled"}>Упростить</button>
+        <button type="button" data-zp="clear">Очистить</button>
+        ${z.osm_polygon ? `<button type="button" data-zp="osm">Сброс OSM</button>` : ""}`;
+      hintEl.textContent = len < 3
+        ? "Кликните по карте минимум 3 раза, чтобы построить полигон (или нажмите «Из круга»)."
+        : "Тяните вершины; потяните или кликните точку на ребре — добавить; ПКМ или Shift+клик — удалить (мин. 3).";
+    }
+    toolsEl.querySelectorAll("[data-zp]").forEach(b => b.onclick = () => {
+      const act = b.dataset.zp;
+      suppressUntil = 0;
+      markTouched();
+      if (act === "c2p" || act === "fromCircle") {
+        pushUndo();
+        z.polygon = _circleToPolyJs(z.center, z.radius_m, 16);
+        z.mode = "polygon";
+      } else if (act === "undo" && history.length) {
+        const prev = history.pop();
+        z.polygon = prev.length ? prev : [];
+      } else if (act === "simp" && z.polygon && z.polygon.length > 3) {
+        pushUndo();
+        z.polygon = _simplifyPolyJs(z.polygon);
+      } else if (act === "clear") {
+        pushUndo();
+        z.polygon = [];
+      } else if (act === "osm" && z.osm_polygon) {
+        pushUndo();
+        z.polygon = _clonePoly(z.osm_polygon);
+        z.mode = "polygon";
+      }
+      renderLayers();
+      renderTools();
+      emit();
+    });
+  }
+
+  function renderLayers() {
+    bgGroup.clearLayers();
+    fgGroup.clearLayers();
+    livePoly = null; activeCircle = null; activeDot = null; activeHandle = null;
+    for (const k of ["C", "B", "A"]) {
+      if (k === active) continue;
+      const z = state[k], col = colorOf(k);
+      if (z.mode === "polygon" && z.polygon && z.polygon.length >= 3) {
+        L.polygon(z.polygon, { interactive: false, color: col, weight: 1.8, dashArray: "5 5", fillColor: col, fillOpacity: .06 }).addTo(bgGroup);
+      } else {
+        L.circle(z.center, { radius: z.radius_m, interactive: false, color: col, weight: 1.8, dashArray: "5 5", fillColor: col, fillOpacity: .06 }).addTo(bgGroup);
+      }
+    }
+    const z = state[active], col = colorOf(active);
+    if (z.mode === "circle") {
+      const c = L.latLng(z.center);
+      activeCircle = L.circle(c, { radius: z.radius_m, interactive: false, color: col, weight: 2.8, fillColor: col, fillOpacity: .16 }).addTo(fgGroup);
+      activeDot = L.circleMarker(c, { radius: 5, interactive: false, color: "#fff", weight: 2, fillColor: col, fillOpacity: 1 }).addTo(fgGroup);
+      activeHandle = L.marker(eastOf(c, z.radius_m), {
+        draggable: true, keyboard: false, title: "Тяните для изменения радиуса",
+        icon: L.divIcon({ className: "zone-handle", iconSize: [18, 18], iconAnchor: [9, 9] }),
+      }).addTo(fgGroup);
+      activeHandle.on("drag", () => {
+        markTouched();
+        z.radius_m = Math.round(Math.max(50, Math.min(maxROf(active), L.latLng(z.center).distanceTo(activeHandle.getLatLng()))));
+        activeCircle.setRadius(z.radius_m);
+        renderTools();
+        emit();
+      });
+      activeHandle.on("dragend", () => {
+        suppressUntil = Date.now() + 180;
+        activeHandle.setLatLng(eastOf(L.latLng(z.center), z.radius_m));
+        emit();
+      });
+    } else {
+      const poly = z.polygon || [];
+      redrawLivePoly(z, col);
+      const vCls = active === "B" ? "poly-vtx zB" : active === "C" ? "poly-vtx zC" : "poly-vtx";
+      poly.forEach((pt, idx) => {
+        const mk = L.marker(pt, {
+          draggable: true, keyboard: false, title: "Тяните вершину; ПКМ / Shift+клик — удалить",
+          icon: L.divIcon({ className: vCls, iconSize: [14, 14], iconAnchor: [7, 7] }),
+        }).addTo(fgGroup);
+        mk.on("dragstart", () => { pushUndo(); markTouched(); });
+        mk.on("drag", () => {
+          const ll = mk.getLatLng();
+          z.polygon[idx] = [+ll.lat.toFixed(6), +ll.lng.toFixed(6)];
+          redrawLivePoly(z, col);
+          emit();
+        });
+        mk.on("dragend", () => { suppressUntil = Date.now() + 180; renderLayers(); renderTools(); emit(); });
+        const delVtx = ev => {
+          L.DomEvent.stop(ev);
+          if (z.polygon.length <= 3) return toast("warn", "Минимум 3 точки", "Полигон должен иметь хотя бы 3 угла");
+          pushUndo();
+          markTouched();
+          z.polygon.splice(idx, 1);
+          renderLayers(); renderTools(); emit();
+        };
+        mk.on("contextmenu", delVtx);
+        mk.on("click", ev => { if (ev.originalEvent && ev.originalEvent.shiftKey) delVtx(ev); });
+      });
+      if (poly.length >= 2) {
+        const n = poly.length >= 3 ? poly.length : poly.length - 1;
+        for (let i = 0; i < n; i++) {
+          const a = poly[i], b = poly[(i + 1) % poly.length];
+          const mid = [+(0.5 * (a[0] + b[0])).toFixed(6), +(0.5 * (a[1] + b[1])).toFixed(6)];
+          const mm = L.marker(mid, {
+            draggable: true, keyboard: false, title: "Потяните или кликните — добавить и сдвинуть вершину",
+            icon: L.divIcon({ className: "poly-mid", iconSize: [14, 14], iconAnchor: [7, 7] }),
+          }).addTo(fgGroup);
+          let insIdx = -1;
+          mm.on("dragstart", () => {
+            pushUndo();
+            markTouched();
+            insIdx = i + 1;
+            z.polygon.splice(insIdx, 0, [...mid]);
+            suppressUntil = Date.now() + 200;
+            mm.getElement()?.classList.add("dragging-vtx");
+            redrawLivePoly(z, col);
+          });
+          mm.on("drag", () => {
+            if (insIdx < 0) return;
+            const ll = mm.getLatLng();
+            z.polygon[insIdx] = [+ll.lat.toFixed(6), +ll.lng.toFixed(6)];
+            redrawLivePoly(z, col);
+            emit();
+          });
+          mm.on("dragend", () => {
+            if (insIdx >= 0) {
+              const ll = mm.getLatLng();
+              z.polygon[insIdx] = [+ll.lat.toFixed(6), +ll.lng.toFixed(6)];
+              insIdx = -1;
+            }
+            suppressUntil = Date.now() + 200;
+            renderLayers(); renderTools(); emit();
+          });
+          mm.on("click", ev => {
+            L.DomEvent.stop(ev);
+            if (insIdx >= 0 || Date.now() < suppressUntil) return;
+            suppressUntil = Date.now() + 150;
+            pushUndo();
+            markTouched();
+            z.polygon.splice(i + 1, 0, mid);
+            renderLayers(); renderTools(); emit();
+          });
+        }
+      }
+    }
+  }
+
+  containerEl.querySelectorAll("[data-zt]").forEach(b => b.onclick = () => {
+    active = b.dataset.zt;
+    history = [];
+    suppressUntil = 0;
+    renderLayers();
+    renderTools();
+    emit();
+  });
+  containerEl.querySelectorAll("[data-zm]").forEach(b => b.onclick = () => {
+    const z = state[active], next = b.dataset.zm;
+    if (z.mode === next) return;
+    z.mode = next;
+    markTouched();
+    suppressUntil = 0;
+    if (next === "polygon") {
+      if (Array.isArray(z.polygon) && z.polygon.length >= 3) {
+        // сохраняем существующий полигон
+      } else if (Array.isArray(z.osm_polygon) && z.osm_polygon.length >= 3) {
+        z.polygon = _clonePoly(z.osm_polygon);
+      } else {
+        z.polygon = [];
+      }
+    }
+    renderLayers();
+    renderTools();
+    emit();
+  });
+
+  map.on("mousemove", e => {
+    const z = state[active];
+    if (z.mode !== "circle") return;
+    if (resizing) {
+      markTouched();
+      z.radius_m = Math.round(Math.max(50, Math.min(maxROf(active), L.latLng(z.center).distanceTo(e.latlng))));
+      if (activeCircle) activeCircle.setRadius(z.radius_m);
+      if (activeHandle) activeHandle.setLatLng(eastOf(L.latLng(z.center), z.radius_m));
+      renderTools();
+      emit();
+    }
+    mapEl.classList.toggle("zone-near-edge", edgeDistPx(e.containerPoint, z) < 9 || resizing);
+  });
+  map.on("mousedown", e => {
+    const z = state[active];
+    if (z.mode !== "circle" || edgeDistPx(e.containerPoint, z) >= 9) return;
+    resizing = true;
+    map.dragging.disable();
+  });
+  const onMapElDown = ev => {
+    if (ev.button !== 0 || ev.target.closest(".leaflet-marker-icon, .leaflet-control")) { downPt = null; return; }
+    downPt = { x: ev.clientX, y: ev.clientY };
+    downTs = Date.now();
+  };
+  const onMapElUp = ev => {
+    if (!downPt) return;
+    const dist = Math.hypot(ev.clientX - downPt.x, ev.clientY - downPt.y);
+    const dt = Date.now() - downTs;
+    downPt = null;
+    if (dist > 6 || dt > 450 || Date.now() < suppressUntil) return;
+    if (ev.target.closest(".leaflet-marker-icon, .leaflet-control")) return;
+    const z = state[active];
+    if (z.mode === "polygon" && (!z.polygon || z.polygon.length < 3)) {
+      addPolyPoint(map.mouseEventToLatLng(ev));
+    }
+  };
+  mapEl.addEventListener("mousedown", onMapElDown);
+  mapEl.addEventListener("mouseup", onMapElUp);
+  const onUp = () => {
+    if (!resizing) return;
+    resizing = false;
+    suppressUntil = Date.now() + 180;
+    map.dragging.enable();
+  };
+  document.addEventListener("mouseup", onUp);
+  map.on("click", e => {
+    if (Date.now() < suppressUntil) return;
+    const z = state[active];
+    if (z.mode === "circle") {
+      markTouched();
+      z.center = [+e.latlng.lat.toFixed(6), +e.latlng.lng.toFixed(6)];
+      renderLayers(); renderTools(); emit();
+    } else if (!z.polygon || z.polygon.length < 3) {
+      addPolyPoint(e.latlng);
+    }
+  });
+
+  function packZone(k, keepPartial = false) {
+    const z = state[k];
+    const hasPoly = Array.isArray(z.polygon) && (keepPartial ? z.polygon.length > 0 : z.polygon.length >= 3);
+    const out = {
+      label: z.label, short_label: z.short_label, mode: z.mode, source: z.source || "manual",
+      center: [+z.center[0].toFixed(6), +z.center[1].toFixed(6)],
+      radius_m: Math.round(z.radius_m),
+      polygon: hasPoly ? _clonePoly(z.polygon) : null,
+    };
+    if (z.osm_polygon) out.osm_polygon = _clonePoly(z.osm_polygon);
+    if (z.mode === "polygon" && Array.isArray(out.polygon) && out.polygon.length >= 3) {
+      out.center = [
+        +(out.polygon.reduce((s, p) => s + p[0], 0) / out.polygon.length).toFixed(6),
+        +(out.polygon.reduce((s, p) => s + p[1], 0) / out.polygon.length).toFixed(6),
+      ];
+    }
+    return out;
+  }
+  function getRegionZones() {
+    return { zone_a: packZone("A", false), zone_b: packZone("B", false), zone_c: packZone("C", false) };
+  }
+  function getRawZones() {
+    return { zone_a: packZone("A", true), zone_b: packZone("B", true), zone_c: packZone("C", true), activeZone: active };
+  }
+
+  function setRegion(reg, fit = true, keepTouched = false) {
+    if (!reg) return;
+    const c = Array.isArray(reg.center) ? [+reg.center[0], +reg.center[1]] : state.A.center;
+    state.A = cloneZ(reg.zone_a, 1500, c);
+    state.B = cloneZ(reg.zone_b, 6000, c);
+    state.C = cloneZ(reg.zone_c, 22000, c);
+    if (!keepTouched) { touched.A = false; touched.B = false; touched.C = false; }
+    history = [];
+    suppressUntil = 0;
+    renderLayers();
+    renderTools();
+    if (fit) fitZoneC();
+    emit();
+  }
+
+  function fitZoneC() {
+    const zc = state.C;
+    try {
+      if (zc.mode === "polygon" && zc.polygon && zc.polygon.length >= 3) {
+        map.fitBounds(L.polygon(zc.polygon).getBounds(), { padding: [18, 18] });
+      } else {
+        map.fitBounds(L.circle(zc.center, { radius: zc.radius_m }).getBounds(), { padding: [18, 18] });
+      }
+    } catch {
+      map.setView(zc.center, 11);
+    }
+  }
+
+  function invalidate() {
+    setTimeout(() => { try { map.invalidateSize(); } catch {} }, 60);
+  }
+
+  function destroy() {
+    document.removeEventListener("mouseup", onUp);
+    mapEl.removeEventListener("mousedown", onMapElDown);
+    mapEl.removeEventListener("mouseup", onMapElUp);
+    try { map.remove(); } catch {}
+  }
+
+  renderLayers();
+  renderTools();
+  setTimeout(() => { try { map.invalidateSize(); fitZoneC(); } catch {} }, 90);
+  return {
+    getBoundaries: getRegionZones,
+    getRawZones,
+    getActiveZone: () => active,
+    getTouchedZones: () => ["A", "B", "C"].filter(k => touched[k]),
+    resetTouched: () => { touched.A = false; touched.B = false; touched.C = false; },
+    setBoundaries: setRegion,
+    setState: (reg, nextActive = active, fit = true, keepTouched = false) => {
+      if (["A", "B", "C"].includes(nextActive)) active = nextActive;
+      setRegion(reg, fit, keepTouched);
+    },
+    invalidate,
+    destroy,
+    setActiveZone: k => { if (["A", "B", "C"].includes(k)) active = k; suppressUntil = 0; renderLayers(); renderTools(); emit(); },
+  };
+}
+
+function _computeZoneCounts(zones, objs) {
+  const inB = (o, z) => z.mode === "polygon" && z.polygon && z.polygon.length >= 3
+    ? _ptInPoly(o.lat, o.lon, z.polygon)
+    : L.latLng(o.lat, o.lon).distanceTo(L.latLng(z.center)) <= z.radius_m;
+  const c = { A: 0, B: 0, C: 0, out: 0 };
+  for (const o of objs || []) {
+    if (o.lat == null || o.lon == null) continue;
+    if (inB(o, zones.zone_a)) c.A++;
+    else if (inB(o, zones.zone_b)) c.B++;
+    else if (inB(o, zones.zone_c)) c.C++;
+    else c.out++;
+  }
+  return c;
+}
+
+function _wizFiltersHtml(prefix, f) {
+  const pts = Array.isArray(f?.property_types) && f.property_types.length ? f.property_types : ["flat"];
+  const rooms = Array.isArray(f?.rooms) ? f.rooms.join(", ") : "";
+  return `<div class="wiz-sec"><h4>Типы недвижимости</h4>
+      <div class="prop-checks" id="${prefix}PropTypes">${PROP_ORDER.map(k => `<label class="prop-pill"><input type="checkbox" name="${prefix}PT" value="${k}" ${pts.includes(k) ? "checked" : ""}><span>${PROP_TYPES[k].label}</span></label>`).join("")}</div>
+    </div>
+    <div class="wiz-sec"><h4>Параметры и границы <span class="meta">(пустое поле — без ограничений)</span></h4>
+      <div class="wiz-grid-2">
+        <label><span>Цена от, ₽</span><input type="number" id="${prefix}Pmin" value="${f?.price_min ?? ""}" placeholder="без ограничений"></label>
+        <label><span>Цена до, ₽</span><input type="number" id="${prefix}Pmax" value="${f?.price_max ?? ""}" placeholder="без ограничений"></label>
+        <label><span>Площадь от, м²</span><input type="number" id="${prefix}Amin" value="${f?.area_min ?? ""}" placeholder="без ограничений"></label>
+        <label><span>Площадь до, м²</span><input type="number" id="${prefix}Amax" value="${f?.area_max ?? ""}" placeholder="без ограничений"></label>
+        <label><span>Участок от, соток</span><input type="number" step="0.5" id="${prefix}PlotMin" value="${f?.plot_area_min ?? ""}" placeholder="без ограничений"></label>
+        <label><span>Участок до, соток</span><input type="number" step="0.5" id="${prefix}PlotMax" value="${f?.plot_area_max ?? ""}" placeholder="без ограничений"></label>
+        <label><span>Комнаты (для квартир)</span><input type="text" id="${prefix}Rooms" value="${esc(rooms)}" placeholder="без ограничений"></label>
+        <label><span>Ремонт</span><select id="${prefix}Reno">
+          <option value="exclude_none" ${(f?.renovation || "exclude_none") === "exclude_none" ? "selected" : ""}>без ремонта — отсеять</option>
+          <option value="strict" ${f?.renovation === "strict" ? "selected" : ""}>только указанный ремонт</option>
+          <option value="off" ${f?.renovation === "off" ? "selected" : ""}>не учитывать</option>
+        </select></label>
+      </div>
+      <div class="prop-checks" style="margin-top:8px">
+        <label class="prop-pill"><input type="checkbox" id="${prefix}Enc" ${f?.exclude_encumbrance !== false ? "checked" : ""}><span>Исключать обременение</span></label>
+        <label class="prop-pill"><input type="checkbox" id="${prefix}Share" ${f?.exclude_share !== false ? "checked" : ""}><span>Исключать доли</span></label>
+        <label class="prop-pill"><input type="checkbox" id="${prefix}Auc" ${f?.exclude_auction !== false ? "checked" : ""}><span>Исключать торги</span></label>
+      </div>
+    </div>`;
+}
+
+function _readWizFilters(prefix) {
+  const pts = $$(`#${prefix}PropTypes input[name="${prefix}PT"]:checked`).map(i => i.value);
+  return {
+    property_types: pts.length ? pts : ["flat"],
+    rooms: ($(`#${prefix}Rooms`)?.value || "").split(/[,\s]+/).map(x => parseInt(x, 10)).filter(x => !isNaN(x)),
+    area_min: optNumVal(`#${prefix}Amin`),
+    area_max: optNumVal(`#${prefix}Amax`),
+    plot_area_min: optNumVal(`#${prefix}PlotMin`),
+    plot_area_max: optNumVal(`#${prefix}PlotMax`),
+    price_min: optNumVal(`#${prefix}Pmin`),
+    price_max: optNumVal(`#${prefix}Pmax`),
+    renovation: $(`#${prefix}Reno`)?.value || "exclude_none",
+    exclude_encumbrance: !!$(`#${prefix}Enc`)?.checked,
+    exclude_share: !!$(`#${prefix}Share`)?.checked,
+    exclude_auction: !!$(`#${prefix}Auc`)?.checked,
+  };
+}
+
+function _renderSitesSummary(prefix, text, kind = "") {
+  const el = $(`#${prefix}SitesAutoStatus`);
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = `sites-auto-status${kind ? ` ${kind}` : ""}`;
+}
+
+function _formatSitesSummaryFromRes(res) {
+  if (res?.resolution?.summary) return res.resolution.summary;
+  const reg = res?.region || {};
+  const s = res?.sites || {};
+  const c = s.cian || {};
+  const cReg = Array.isArray(c.regions) && c.regions.length ? `[${c.regions.join(", ")}]` : (c.region ?? "");
+  const aUrl = String((s.avito || {}).search_url || "");
+  const aSlug = aUrl.includes("avito.ru/") ? aUrl.split("avito.ru/")[1].split("/")[0] : aUrl;
+  const aMode = s.avito?.strict_prefix !== false ? "строго город" : "регион/область";
+  const yPath = String((s.yandex || {}).region_path || "");
+  const subj = res?.resolution?.subject || res?.subject || "";
+  const dn = reg.display_name || "Выбранная зона";
+  const loc = subj && !dn.toLowerCase().includes(subj.toLowerCase()) ? `${dn} (${subj})` : dn;
+  return `✓ ${loc} · ЦИАН ${c.host || "www.cian.ru"} (${cReg}) · Авито ${aSlug} (${aMode}) · Яндекс ${yPath}`;
+}
+
+function _wizSitesHtml(prefix, s) {
+  return `<div class="wiz-sec"><h4>Источники объявлений (ЦИАН, Авито, Яндекс)</h4>
+    <p class="meta" style="margin-bottom:8px">Адреса ЦИАН, Авито и Яндекс Недвижимости подбираются автоматически по кругам и полигонам с шага 1. Настраивать вручную ничего не требуется — но при желании можно скорректировать значения или вставить ссылку поиска с сайта.</p>
+    <div class="wiz-auto-bar">
+      <button type="button" class="btn-pri sm" id="${prefix}AutoDetectSitesBtn">🔍 Автоопределить по зонам</button>
+      <span class="sites-auto-status" id="${prefix}SitesAutoStatus">При переходе сюда источники определяются автоматически по зонам шага 1.</span>
+    </div>
+    <div class="wiz-col" style="gap:8px">
+      <label><span>ЦИАН (region / host)</span>
+        <div class="url-parse-row"><input type="number" id="${prefix}CianReg" value="${s?.cian?.region ?? ""}" data-regions="${esc(JSON.stringify(Array.isArray(s?.cian?.regions) ? s.cian.regions : []))}"><input type="text" id="${prefix}CianHost" value="${esc(s?.cian?.host || "www.cian.ru")}"></div>
+        <div class="url-parse-row"><input type="text" id="${prefix}CianUrlIn" data-url-helper="1" placeholder="Вставьте ссылку поиска ЦИАН для авторазбора"><button type="button" class="btn-sec sm" data-wparse="cian">Разобрать</button></div>
+      </label>
+      <label><span>Авито (URL поиска)</span>
+        <div class="url-parse-row"><input type="text" id="${prefix}AvitoUrl" value="${esc(s?.avito?.search_url || "")}"><label style="display:flex;align-items:center;gap:4px;font-size:11px;white-space:nowrap"><input type="checkbox" id="${prefix}AvitoStrict" ${s?.avito?.strict_prefix !== false ? "checked" : ""}>строгий город</label><button type="button" class="btn-sec sm" data-wparse="avito">Разобрать</button></div>
+      </label>
+      <label><span>Яндекс (region_path / city_rgid)</span>
+        <div class="url-parse-row"><input type="text" id="${prefix}YandexPath" value="${esc(s?.yandex?.region_path || "")}"><input type="text" id="${prefix}YandexRgid" value="${esc(s?.yandex?.city_rgid || "")}" placeholder="rgid (необязат.)"></div>
+        <div class="url-parse-row"><input type="text" id="${prefix}YandexUrlIn" data-url-helper="1" placeholder="Вставьте ссылку поиска Яндекс Недвижимости"><button type="button" class="btn-sec sm" data-wparse="yandex">Разобрать</button></div>
+      </label>
+    </div>
+  </div>`;
+}
+
+function _bindWizSiteParse(root, prefix, onManual) {
+  root.querySelectorAll("[data-wparse]").forEach(btn => btn.onclick = async () => {
+    const site = btn.dataset.wparse;
+    const rawUrl = site === "cian" ? $(`#${prefix}CianUrlIn`)?.value : site === "avito" ? $(`#${prefix}AvitoUrl`)?.value : $(`#${prefix}YandexUrlIn`)?.value;
+    try {
+      const r = await post("/api/regions/parse-url", { site, url: rawUrl });
+      if (site === "cian") { $(`#${prefix}CianReg`).value = r.region; $(`#${prefix}CianReg`).dataset.regions = "[]"; $(`#${prefix}CianHost`).value = r.host; }
+      if (site === "avito") { $(`#${prefix}AvitoUrl`).value = r.search_url; $(`#${prefix}AvitoStrict`).checked = !!r.strict_prefix; }
+      if (site === "yandex") { $(`#${prefix}YandexPath`).value = r.region_path; if (r.city_rgid) $(`#${prefix}YandexRgid`).value = r.city_rgid; }
+      if (typeof onManual === "function") onManual();
+      toast("ok", "Ссылка разобрана", "Параметры источника подставлены");
+    } catch (e) { toast("warn", "Не удалось разобрать ссылку", e.message); }
+  });
+}
+
+function _readWizSites(prefix) {
+  let regions = [];
+  try {
+    const raw = JSON.parse($(`#${prefix}CianReg`)?.dataset?.regions || "[]");
+    if (Array.isArray(raw)) regions = raw.map(Number).filter(n => Number.isFinite(n) && n > 0);
+  } catch {}
+  return {
+    cian: {
+      region: parseInt($(`#${prefix}CianReg`)?.value, 10) || undefined,
+      regions: regions.length ? regions : null,
+      host: ($(`#${prefix}CianHost`)?.value || "").trim() || "www.cian.ru",
+    },
+    avito: { search_url: ($(`#${prefix}AvitoUrl`)?.value || "").trim(), strict_prefix: !!$(`#${prefix}AvitoStrict`)?.checked },
+    yandex: { region_path: ($(`#${prefix}YandexPath`)?.value || "").trim(), city_rgid: ($(`#${prefix}YandexRgid`)?.value || "").trim() },
+  };
+}
+
+function _applyResolvedToWiz(prefix, resolved) {
+  if (!resolved) return;
+  const s = resolved.sites || {};
+  if (s.cian) {
+    if ($(`#${prefix}CianReg`)) {
+      $(`#${prefix}CianReg`).value = s.cian.region ?? "";
+      $(`#${prefix}CianReg`).dataset.regions = JSON.stringify(Array.isArray(s.cian.regions) ? s.cian.regions : []);
+    }
+    if ($(`#${prefix}CianHost`)) $(`#${prefix}CianHost`).value = s.cian.host || "www.cian.ru";
+  }
+  if (s.avito) {
+    if ($(`#${prefix}AvitoUrl`)) $(`#${prefix}AvitoUrl`).value = s.avito.search_url || "";
+    if ($(`#${prefix}AvitoStrict`)) $(`#${prefix}AvitoStrict`).checked = s.avito.strict_prefix !== false;
+  }
+  if (s.yandex) {
+    if ($(`#${prefix}YandexPath`)) $(`#${prefix}YandexPath`).value = s.yandex.region_path || "";
+    if ($(`#${prefix}YandexRgid`)) $(`#${prefix}YandexRgid`).value = s.yandex.city_rgid || "";
+  }
+}
+
+let _ACTIVE_MZE = null;
+let _ACTIVE_MODAL_BEFORE_CLOSE = null;
+const NS_DRAFT_KEY = "rw.newSessionDraft.v1";
+
+function _cleanupMze() {
+  if (_ACTIVE_MZE) { _ACTIVE_MZE.destroy(); _ACTIVE_MZE = null; }
+}
+function _loadNewSessDraft() {
+  try {
+    const raw = store.get(NS_DRAFT_KEY, "");
+    if (!raw) return null;
+    const d = JSON.parse(raw);
+    return (d && typeof d === "object" && d.region) ? d : null;
+  } catch { return null; }
+}
+function _saveNewSessDraft(d) {
+  try { store.set(NS_DRAFT_KEY, JSON.stringify(d)); } catch {}
+}
+function _clearNewSessDraft() {
+  try { localStorage.removeItem(NS_DRAFT_KEY); } catch { store.set(NS_DRAFT_KEY, ""); }
+}
+
+async function openNewSessionModal() {
+  _cleanupMze();
+  _ACTIVE_MODAL_BEFORE_CLOSE = null;
+  let curRegion = {
+    preset_id: "simferopol", display_name: "Симферополь", short_name: "Симферополь", center: [44.9521, 34.1024], zoom: 12,
+    filter_outside_c: true,
+    zone_a: { label: "Центр", short_label: "Зона A", mode: "circle", center: [44.9521, 34.1024], radius_m: 1500, polygon: null },
+    zone_b: { label: "Симферополь", short_label: "Симферополь", mode: "circle", source: "fallback", center: [44.9521, 34.1024], radius_m: 6000, polygon: null },
+    zone_c: { label: "Пригороды", short_label: "Пригород", mode: "circle", source: "fallback", center: [44.9521, 34.1024], radius_m: 22000, polygon: null },
+  };
+  let curSites = {
+    cian: { region: 175657, host: "krym.cian.ru" },
+    avito: { search_url: "https://www.avito.ru/simferopol/kvartiry/prodam", strict_prefix: true },
+    yandex: { region_path: "simferopol", city_rgid: "" },
+  };
+  let defFilters = { property_types: ["flat"], rooms: [1, 2, 3], area_min: 40, area_max: null, plot_area_min: null, plot_area_max: null, price_min: null, price_max: null, renovation: "exclude_none", exclude_encumbrance: true, exclude_share: true, exclude_auction: true };
+  let activeTab = "geo", activeZone = "A", initName = "", initCat = "";
+  let initTouched = [];
+  let sitesSyncedSig = "", sitesManuallyEdited = false, sitesVisitedOnce = false, sitesAutoBusy = false, sitesSummaryTxt = "";
+  const draft = _loadNewSessDraft();
+  if (draft) {
+    curRegion = draft.region;
+    if (draft.sites) curSites = draft.sites;
+    if (draft.filters) defFilters = { ...defFilters, ...draft.filters };
+    activeTab = ["geo", "filters", "sites"].includes(draft.activeTab) ? draft.activeTab : "geo";
+    activeZone = ["A", "B", "C"].includes(draft.activeZone) ? draft.activeZone : "A";
+    initTouched = Array.isArray(draft.touchedZones) ? draft.touchedZones : [];
+    sitesSyncedSig = String(draft.sitesSyncedSig || "");
+    sitesManuallyEdited = !!draft.sitesManuallyEdited;
+    sitesVisitedOnce = !!draft.sitesVisitedOnce;
+    sitesSummaryTxt = String(draft.sitesSummaryTxt || "");
+    initName = draft.name ?? (curRegion.display_name || "Симферополь");
+    initCat = draft.catQuery ?? "";
+  } else {
+    try {
+      const res = await post("/api/regions/resolve", { catalog_id: "simferopol", fetch_osm: false });
+      if (res?.region) curRegion = res.region;
+      if (res?.sites) curSites = res.sites;
+    } catch {}
+    initName = curRegion.display_name || "Симферополь";
+  }
+
+  $("#modalBody").innerHTML = `<div class="wide-win" id="nsWiz">
+    <h3>Новая сессия</h3>
+    <div class="wiz-tabs">
+      <button type="button" class="wiz-tab ${activeTab === "geo" ? "on" : ""}" data-wtab="geo">1. Территория и зоны</button>
+      <button type="button" class="wiz-tab ${activeTab === "filters" ? "on" : ""}" data-wtab="filters">2. Типы и фильтры</button>
+      <button type="button" class="wiz-tab ${activeTab === "sites" ? "on" : ""}" data-wtab="sites">3. Источники</button>
+    </div>
+    <div class="wiz-pane ${activeTab === "geo" ? "" : "hidden"}" data-wpane="geo">
+      <div class="wiz-grid-2" style="margin-bottom:8px">
+        <label><span>Название сессии</span><input type="text" id="nsName" value="${esc(initName)}"></label>
+        <label><span>Поиск города / территории</span>
+          <div class="cat-search-wrap">
+            <input type="text" id="nsCatInput" value="${esc(initCat)}" placeholder="Начните вводить любой город (Воронеж, Анадырь, Саки…)" autocomplete="off">
+            <div class="cat-dropdown hidden" id="nsCatDrop"></div>
+          </div>
+        </label>
+      </div>
+      <div class="btn-row" style="margin-bottom:8px;justify-content:space-between;flex-wrap:wrap;gap:6px">
+        <div class="btn-row" style="gap:6px">
+          <button type="button" class="btn-sec sm" id="nsMapPickBtn">🗺 Выбрать зону на карте</button>
+          <button type="button" class="btn-pri sm" id="nsResolveZoneBtn">Подобрать источники под эту зону</button>
+        </div>
+        <label class="prop-pill"><input type="checkbox" id="nsFilterOutC" ${curRegion.filter_outside_c !== false ? "checked" : ""}><span>Отсеивать вне внешнего контура C</span></label>
+      </div>
+      <div id="nsStatus" class="meta" style="margin-bottom:6px">${draft
+        ? `Восстановлен незавершённый черновик (<b>${esc(curRegion.display_name || "")}</b>) — можно продолжить или нажать «Сбросить».`
+        : `Текущая территория: <b>${esc(curRegion.display_name || "")}</b>`}</div>
+      <div id="nsMapHost"></div>
+    </div>
+    <div class="wiz-pane ${activeTab === "filters" ? "" : "hidden"}" data-wpane="filters">${_wizFiltersHtml("ns", defFilters)}</div>
+    <div class="wiz-pane ${activeTab === "sites" ? "" : "hidden"}" data-wpane="sites">${_wizSitesHtml("ns", curSites)}</div>
+    <div class="confirm-acts">
+      <button type="button" class="btn-sec" id="btnResetSessDraft" title="Очистить черновик, полигоны и вернуть значения по умолчанию">Сбросить</button>
+      <button type="button" class="btn-sec" data-c="cancel">Отмена</button>
+      <button type="button" class="btn-pri" id="btnCreateSessGo">Создать и переключиться</button>
+    </div>
+  </div>`;
+  $("#modal").classList.remove("hidden");
+  const wiz = $("#nsWiz");
+  let draftReady = false, applyingSites = false;
+  const zonesSig = () => JSON.stringify(mze.getRawZones());
+  const saveDraft = () => {
+    if (!draftReady || !$("#nsWiz")) return;
+    const raw = mze.getRawZones();
+    _saveNewSessDraft({
+      name: $("#nsName")?.value ?? "",
+      catQuery: $("#nsCatInput")?.value ?? "",
+      activeTab,
+      activeZone: raw.activeZone,
+      touchedZones: mze.getTouchedZones(),
+      sitesSyncedSig,
+      sitesManuallyEdited,
+      sitesVisitedOnce,
+      sitesSummaryTxt,
+      region: {
+        ...curRegion,
+        filter_outside_c: !!$("#nsFilterOutC")?.checked,
+        zone_a: raw.zone_a,
+        zone_b: raw.zone_b,
+        zone_c: raw.zone_c,
+      },
+      filters: _readWizFilters("ns"),
+      sites: _readWizSites("ns"),
+    });
+  };
+  const mze = createModalZoneEditor($("#nsMapHost"), curRegion, () => saveDraft(), activeZone, initTouched);
+  _ACTIVE_MZE = mze;
+  _ACTIVE_MODAL_BEFORE_CLOSE = saveDraft;
+  draftReady = true;
+  if (sitesSummaryTxt) _renderSitesSummary("ns", sitesSummaryTxt, sitesManuallyEdited ? "manual" : "ok");
+
+  const markSitesManual = () => {
+    if (applyingSites) return;
+    sitesManuallyEdited = true;
+    sitesSummaryTxt = "Изменено вручную — нажмите «Автоопределить по зонам», чтобы подобрать заново.";
+    _renderSitesSummary("ns", sitesSummaryTxt, "manual");
+    saveDraft();
+  };
+  _bindWizSiteParse(wiz, "ns", markSitesManual);
+  const sitesPane = wiz.querySelector('[data-wpane="sites"]');
+  if (sitesPane) {
+    sitesPane.addEventListener("input", e => {
+      if (e.target.closest("#nsAutoDetectSitesBtn") || e.target.dataset.urlHelper) return;
+      if (e.target.matches("input, select")) markSitesManual();
+    });
+    sitesPane.addEventListener("change", e => {
+      if (e.target.closest("#nsAutoDetectSitesBtn") || e.target.dataset.urlHelper) return;
+      if (e.target.matches("input, select")) markSitesManual();
+    });
+  }
+  wiz.addEventListener("input", e => { if (!e.target.closest('[data-wpane="sites"]')) saveDraft(); });
+  wiz.addEventListener("change", e => { if (!e.target.closest('[data-wpane="sites"]')) saveDraft(); });
+
+  async function autoDetectSites({ force = false, silent = false } = {}) {
+    if (sitesAutoBusy || !$("#nsWiz")) return;
+    if (!force && sitesManuallyEdited) return;
+    sitesAutoBusy = true;
+    const btn1 = $("#nsResolveZoneBtn"), btn3 = $("#nsAutoDetectSitesBtn");
+    if (btn1) { btn1.disabled = true; btn1.textContent = "Определяю…"; }
+    if (btn3) { btn3.disabled = true; btn3.textContent = "Определяю…"; }
+    _renderSitesSummary("ns", "Определяю источники по кругам и полигонам с шага 1…", "busy");
+    try {
+      const z = mze.getBoundaries();
+      const touchedZones = mze.getTouchedZones();
+      const res = await post("/api/regions/resolve-from-map", {
+        ...z,
+        center: z.zone_a.center,
+        touched_zones: touchedZones,
+        active_zone: mze.getActiveZone(),
+      });
+      applyingSites = true;
+      try { _applyResolvedToWiz("ns", res); } finally { applyingSites = false; }
+      const mergedReg = {
+        ...curRegion,
+        ...res.region,
+        zone_a: z.zone_a,
+        zone_b: z.zone_b,
+        zone_c: z.zone_c,
+      };
+      if (Array.isArray(res.adjusted_zones) && res.adjusted_zones.length) {
+        if (res.adjusted_zones.includes("B")) mergedReg.zone_b = res.region.zone_b;
+        if (res.adjusted_zones.includes("C")) mergedReg.zone_c = res.region.zone_c;
+        curRegion = mergedReg;
+        mze.setBoundaries(mergedReg, false, true);
+      } else {
+        curRegion = mergedReg;
+      }
+      if (!$("#nsName").value.trim() || $("#nsName").value === "Симферополь") {
+        $("#nsName").value = res.region.display_name;
+      }
+      sitesSyncedSig = zonesSig();
+      sitesManuallyEdited = false;
+      sitesVisitedOnce = true;
+      sitesSummaryTxt = _formatSitesSummaryFromRes(res);
+      _renderSitesSummary("ns", sitesSummaryTxt, "ok");
+      $("#nsStatus").innerHTML = `Подобрано по карте: <b>${esc(res.region.display_name)}</b>${res.resolution?.subject ? ` (${esc(res.resolution.subject)})` : ""}`;
+      saveDraft();
+      if (!silent) toast("ok", "Источники подобраны", res.region.display_name);
+    } catch (e) {
+      _renderSitesSummary("ns", `Не удалось автоопределить: ${e.message}`, "warn");
+      if (!silent) toast("warn", "Не удалось подобрать по карте", e.message);
+    } finally {
+      sitesAutoBusy = false;
+      if (btn1) { btn1.disabled = false; btn1.textContent = "Подобрать источники под эту зону"; }
+      if (btn3) { btn3.disabled = false; btn3.textContent = "🔍 Автоопределить по зонам"; }
+    }
+  }
+
+  const setTab = name => {
+    activeTab = name;
+    wiz.querySelectorAll("[data-wtab]").forEach(b => b.classList.toggle("on", b.dataset.wtab === name));
+    wiz.querySelectorAll("[data-wpane]").forEach(p => p.classList.toggle("hidden", p.dataset.wpane !== name));
+    if (name === "geo") mze.invalidate();
+    if (name === "sites" && !sitesManuallyEdited && (!sitesVisitedOnce || sitesSyncedSig !== zonesSig())) {
+      autoDetectSites({ silent: true });
+    }
+    saveDraft();
+  };
+  wiz.querySelectorAll("[data-wtab]").forEach(b => b.onclick = () => setTab(b.dataset.wtab));
+  if (activeTab === "sites" && !sitesManuallyEdited && (!sitesVisitedOnce || sitesSyncedSig !== zonesSig())) {
+    autoDetectSites({ silent: true });
+  }
+
+  const catSearch = _bindCatalogSearch(
+    $("#nsCatInput"), $("#nsCatDrop"),
+    async picked => {
+      $("#nsStatus").innerHTML = `Подбираю границы и источники для <b>${esc(picked.short_name || picked.display_name)}</b>…`;
+      try {
+        const res = await post("/api/regions/resolve", {
+          catalog_id: picked.catalog_id || undefined,
+          osm_id: picked.osm_id || undefined,
+          osm_type: picked.osm_type || undefined,
+          query: picked.short_name || picked.display_name,
+          subject: picked.subject || "",
+          lat: picked.lat, lon: picked.lon,
+          fetch_osm: true,
+        });
+        curRegion = res.region;
+        mze.setBoundaries(curRegion, true);
+        applyingSites = true;
+        try { _applyResolvedToWiz("ns", res); } finally { applyingSites = false; }
+        sitesSyncedSig = zonesSig();
+        sitesManuallyEdited = false;
+        sitesVisitedOnce = true;
+        sitesSummaryTxt = _formatSitesSummaryFromRes(res);
+        _renderSitesSummary("ns", sitesSummaryTxt, "ok");
+        $("#nsName").value = curRegion.display_name || picked.short_name;
+        $("#nsCatInput").value = curRegion.display_name || picked.short_name;
+        $("#nsStatus").innerHTML = `Выбрано: <b>${esc(curRegion.display_name)}</b>${res.resolution?.subject ? ` (${esc(res.resolution.subject)})` : ""}`;
+        saveDraft();
+      } catch (e) {
+        toast("warn", "Не удалось загрузить регион", e.message);
+      }
+    },
+    () => {
+      mze.setActiveZone("C");
+      $("#nsStatus").innerHTML = `Режим карты: выделите нужную область (зоны A/B/C) и нажмите <b>«Подобрать источники под эту зону»</b>.`;
+      saveDraft();
+    }
+  );
+  $("#nsMapPickBtn").onclick = () => {
+    catSearch.close();
+    mze.setActiveZone("C");
+    $("#nsStatus").innerHTML = `Режим карты: разметьте нужный контур (например, Симферополь → Саки) и нажмите <b>«Подобрать источники под эту зону»</b>.`;
+    saveDraft();
+  };
+  $("#nsResolveZoneBtn").onclick = () => autoDetectSites({ force: true, silent: false });
+  if ($("#nsAutoDetectSitesBtn")) $("#nsAutoDetectSitesBtn").onclick = () => autoDetectSites({ force: true, silent: false });
+
+  $("#btnResetSessDraft").onclick = async () => {
+    draftReady = false;
+    _ACTIVE_MODAL_BEFORE_CLOSE = null;
+    _clearNewSessDraft();
+    await openNewSessionModal();
+    toast("ok", "Черновик сброшен", "Параметры новой сессии возвращены к исходным");
+  };
+  $('#modalBody [data-c="cancel"]').onclick = () => closeModal();
+  $("#btnCreateSessGo").onclick = async () => {
+    const name = ($("#nsName").value || "").trim();
+    if (!name) return toast("warn", "Укажите название", "Введите название новой сессии");
+    const rawZones = mze.getRawZones();
+    for (const [zk, zlbl] of [["zone_a", "A"], ["zone_b", "B"], ["zone_c", "C"]]) {
+      const z = rawZones[zk];
+      if (z.mode === "polygon" && (!Array.isArray(z.polygon) || z.polygon.length < 3)) {
+        setTab("geo");
+        mze.setActiveZone(zlbl);
+        return toast("warn", `Незавершённый полигон (зона ${zlbl})`, "Поставьте минимум 3 точки на карте или переключитесь на круг");
+      }
+    }
+    if (!sitesManuallyEdited && sitesSyncedSig !== zonesSig()) {
+      await autoDetectSites({ silent: true });
+    }
+    const zones = mze.getBoundaries();
+    const region = {
+      ...curRegion,
+      filter_outside_c: !!$("#nsFilterOutC").checked,
+      zone_a: zones.zone_a,
+      zone_b: zones.zone_b,
+      zone_c: zones.zone_c,
+      center: zones.zone_a.center,
+    };
+    const btn = $("#btnCreateSessGo");
+    btn.disabled = true; btn.textContent = "Создаю…";
+    try {
+      const r = await post("/api/sessions", {
+        name,
+        region,
+        filters: _readWizFilters("ns"),
+        sites: _readWizSites("ns"),
+        switch: true,
+      });
+      SESSIONS = r;
+      draftReady = false;
+      _ACTIVE_MODAL_BEFORE_CLOSE = null;
+      _clearNewSessDraft();
+      _cleanupMze();
+      closeModal();
+      await afterSessionChanged();
+      toast("ok", "Сессия создана", name);
+    } catch (e) {
+      toast("warn", "Не удалось создать сессию", e.message);
+      btn.disabled = false; btn.textContent = "Создать и переключиться";
+    }
+  };
+}
+
+async function openSessionZonesModal() {
+  _cleanupMze();
+  await loadSettings();
+  let curRegion = JSON.parse(JSON.stringify(SETTINGS.region || {}));
+  const curName = SETTINGS.session_name || (SESSIONS.sessions || []).find(s => s.active)?.name || "Сессия";
+  const curSites = JSON.parse(JSON.stringify(SETTINGS.sites || {}));
+  const curFilters = JSON.parse(JSON.stringify(SETTINGS.filters || {}));
+
+  $("#modalBody").innerHTML = `<div class="wide-win" id="smWiz">
+    <h3>Управление сессией и зонами</h3>
+    <div class="wiz-tabs">
+      <button type="button" class="wiz-tab on" data-wtab="geo">1. Территория и зоны</button>
+      <button type="button" class="wiz-tab" data-wtab="filters">2. Типы и фильтры</button>
+      <button type="button" class="wiz-tab" data-wtab="sites">3. Источники</button>
+    </div>
+    <div class="wiz-pane" data-wpane="geo">
+      <div class="wiz-grid-2" style="margin-bottom:8px">
+        <label><span>Название сессии</span><input type="text" id="smName" value="${esc(curName)}"></label>
+        <label><span>Сменить город / территорию</span>
+          <div class="cat-search-wrap">
+            <input type="text" id="smCatInput" placeholder="Поиск по каталогу / OSM (необязательно)" autocomplete="off">
+            <div class="cat-dropdown hidden" id="smCatDrop"></div>
+          </div>
+        </label>
+      </div>
+      <div class="btn-row" style="margin-bottom:8px;justify-content:space-between;flex-wrap:wrap;gap:6px">
+        <div class="btn-row" style="gap:6px">
+          <button type="button" class="btn-sec sm" id="smResolveZoneBtn">Подобрать источники под контур</button>
+        </div>
+        <label class="prop-pill"><input type="checkbox" id="smFilterOutC" ${curRegion.filter_outside_c !== false ? "checked" : ""}><span>Отсеивать вне внешнего контура C</span></label>
+      </div>
+      <div class="live-zone-counts" id="smZoneCounts"></div>
+      <div id="smMapHost"></div>
+    </div>
+    <div class="wiz-pane hidden" data-wpane="filters">${_wizFiltersHtml("sm", curFilters)}</div>
+    <div class="wiz-pane hidden" data-wpane="sites">${_wizSitesHtml("sm", curSites)}</div>
+    <div class="confirm-acts">
+      <button type="button" class="btn-sec" data-c="cancel">Отмена</button>
+      <button type="button" class="btn-pri" id="btnSaveSessFull">Сохранить и пересчитать</button>
+    </div>
+  </div>`;
+  $("#modal").classList.remove("hidden");
+  const wiz = $("#smWiz");
+  const updateCounts = zones => {
+    const c = _computeZoneCounts(zones, OBJS);
+    const el = $("#smZoneCounts");
+    if (el) el.innerHTML = `<span class="zc-chip a">A: <b>${fmt(c.A)}</b></span><span class="zc-chip b">B: <b>${fmt(c.B)}</b></span><span class="zc-chip c">C: <b>${fmt(c.C)}</b></span><span class="zc-chip out">вне C: <b>${fmt(c.out)}</b></span>`;
+  };
+  const mze = createModalZoneEditor($("#smMapHost"), curRegion, updateCounts);
+  _ACTIVE_MZE = mze;
+  updateCounts(mze.getBoundaries());
+  const smZonesSig = () => JSON.stringify(mze.getRawZones());
+  let smSitesSyncedSig = smZonesSig(), smSitesManuallyEdited = false, smSitesAutoBusy = false, smApplyingSites = false;
+  const smMarkManual = () => {
+    if (smApplyingSites) return;
+    smSitesManuallyEdited = true;
+    _renderSitesSummary("sm", "Изменено вручную — нажмите «Автоопределить по зонам», чтобы подобрать заново.", "manual");
+  };
+  _bindWizSiteParse(wiz, "sm", smMarkManual);
+  const smSitesPane = wiz.querySelector('[data-wpane="sites"]');
+  if (smSitesPane) {
+    smSitesPane.addEventListener("input", e => {
+      if (e.target.closest("#smAutoDetectSitesBtn") || e.target.dataset.urlHelper) return;
+      if (e.target.matches("input, select")) smMarkManual();
+    });
+    smSitesPane.addEventListener("change", e => {
+      if (e.target.closest("#smAutoDetectSitesBtn") || e.target.dataset.urlHelper) return;
+      if (e.target.matches("input, select")) smMarkManual();
+    });
+  }
+
+  async function smAutoDetectSites({ force = false, silent = false } = {}) {
+    if (smSitesAutoBusy || !$("#smWiz")) return;
+    if (!force && smSitesManuallyEdited) return;
+    smSitesAutoBusy = true;
+    const btn1 = $("#smResolveZoneBtn"), btn3 = $("#smAutoDetectSitesBtn");
+    if (btn1) { btn1.disabled = true; btn1.textContent = "Определяю…"; }
+    if (btn3) { btn3.disabled = true; btn3.textContent = "Определяю…"; }
+    _renderSitesSummary("sm", "Определяю источники по кругам и полигонам с шага 1…", "busy");
+    try {
+      const z = mze.getBoundaries();
+      const res = await post("/api/regions/resolve-from-map", {
+        ...z,
+        center: z.zone_a.center,
+        touched_zones: mze.getTouchedZones(),
+        active_zone: mze.getActiveZone(),
+      });
+      smApplyingSites = true;
+      try { _applyResolvedToWiz("sm", res); } finally { smApplyingSites = false; }
+      const mergedReg = { ...curRegion, ...res.region, zone_a: z.zone_a, zone_b: z.zone_b, zone_c: z.zone_c };
+      if (Array.isArray(res.adjusted_zones) && res.adjusted_zones.length) {
+        if (res.adjusted_zones.includes("B")) mergedReg.zone_b = res.region.zone_b;
+        if (res.adjusted_zones.includes("C")) mergedReg.zone_c = res.region.zone_c;
+        curRegion = mergedReg;
+        mze.setBoundaries(mergedReg, false, true);
+      } else {
+        curRegion = mergedReg;
+      }
+      smSitesSyncedSig = smZonesSig();
+      smSitesManuallyEdited = false;
+      _renderSitesSummary("sm", _formatSitesSummaryFromRes(res), "ok");
+      if (!silent) toast("ok", "Источники подобраны", res.region.display_name);
+    } catch (e) {
+      _renderSitesSummary("sm", `Не удалось автоопределить: ${e.message}`, "warn");
+      if (!silent) toast("warn", "Не удалось подобрать", e.message);
+    } finally {
+      smSitesAutoBusy = false;
+      if (btn1) { btn1.disabled = false; btn1.textContent = "Подобрать источники под контур"; }
+      if (btn3) { btn3.disabled = false; btn3.textContent = "🔍 Автоопределить по зонам"; }
+    }
+  }
+
+  wiz.querySelectorAll("[data-wtab]").forEach(b => b.onclick = () => {
+    const name = b.dataset.wtab;
+    wiz.querySelectorAll("[data-wtab]").forEach(x => x.classList.toggle("on", x.dataset.wtab === name));
+    wiz.querySelectorAll("[data-wpane]").forEach(p => p.classList.toggle("hidden", p.dataset.wpane !== name));
+    if (name === "geo") mze.invalidate();
+    if (name === "sites" && !smSitesManuallyEdited && smZonesSig() !== smSitesSyncedSig) {
+      smAutoDetectSites({ silent: true });
+    }
+  });
+
+  _bindCatalogSearch(
+    $("#smCatInput"), $("#smCatDrop"),
+    async picked => {
+      try {
+        const res = await post("/api/regions/resolve", {
+          catalog_id: picked.catalog_id || undefined,
+          osm_id: picked.osm_id || undefined,
+          osm_type: picked.osm_type || undefined,
+          query: picked.short_name || picked.display_name,
+          subject: picked.subject || "",
+          lat: picked.lat, lon: picked.lon, fetch_osm: true,
+        });
+        curRegion = res.region;
+        mze.setBoundaries(curRegion, true);
+        smApplyingSites = true;
+        try { _applyResolvedToWiz("sm", res); } finally { smApplyingSites = false; }
+        smSitesSyncedSig = smZonesSig();
+        smSitesManuallyEdited = false;
+        _renderSitesSummary("sm", _formatSitesSummaryFromRes(res), "ok");
+        $("#smCatInput").value = curRegion.display_name || picked.short_name;
+        toast("ok", "Регион загружен", "Нажмите «Сохранить и пересчитать», чтобы применить изменения");
+      } catch (e) { toast("warn", "Ошибка загрузки региона", e.message); }
+    },
+    () => mze.setActiveZone("C")
+  );
+  $("#smResolveZoneBtn").onclick = () => smAutoDetectSites({ force: true, silent: false });
+  if ($("#smAutoDetectSitesBtn")) $("#smAutoDetectSitesBtn").onclick = () => smAutoDetectSites({ force: true, silent: false });
+
+  $('#modalBody [data-c="cancel"]').onclick = () => { _cleanupMze(); closeModal(); };
+  $("#btnSaveSessFull").onclick = async () => {
+    const btn = $("#btnSaveSessFull");
+    btn.disabled = true; btn.textContent = "Сохраняю…";
+    try {
+      const z = mze.getBoundaries();
+      const region = {
+        ...curRegion,
+        filter_outside_c: !!$("#smFilterOutC").checked,
+        zone_a: z.zone_a, zone_b: z.zone_b, zone_c: z.zone_c,
+        center: z.zone_a.center,
+      };
+      const r = await post("/api/session/update-full", {
+        session_name: ($("#smName").value || "").trim() || curName,
+        region,
+        filters: _readWizFilters("sm"),
+        sites: _readWizSites("sm"),
+      });
+      SETTINGS = r.settings;
+      BOUNDARIES = r.boundaries;
+      SESSIONS = r.sessions || SESSIONS;
+      _cleanupMze();
+      closeModal();
+      applyRegionLabels(SETTINGS);
+      recenterMaps(SETTINGS);
+      renderSessionSwitcher();
+      await loadData();
+      if (view === "settings") renderSettings();
+      toast("ok", "Сессия обновлена", `Пересчитано объявлений: ${r.updated}, объектов: ${r.objects}`);
+    } catch (e) {
+      toast("warn", "Не удалось сохранить", e.message);
+      btn.disabled = false; btn.textContent = "Сохранить и пересчитать";
+    }
+  };
 }
 
 // ---------- уведомления ----------
@@ -2679,6 +4439,8 @@ const LH_KIND_BADGE = {
   cards_offer: ["📦", "Пакет карточек"],
   cards_applied: ["📦", "Карточки приняты"],
   favorites_offer: ["♥", "Избранное по LAN"],
+  session_share: ["🗂", "Передана сессия"],
+  session_share_applied: ["🗂", "Сессия принята"],
   favorites_applied: ["♥", "Избранное принято"],
   db_offer: ["🗄", "Снимок базы"],
   db_applied: ["🗄", "База принята"],
@@ -3428,6 +5190,7 @@ async function openLanMarksModal(initialPeerId = null, initialTab = "pull") {
 }
 
 function lanReqKindTitle(req) {
+  if (req.kind === "session_share") return `Сессия «${req.session_name || "Новая сессия"}» (${req.region_summary || ""})`;
   if (req.kind === "marks") return `Отметки и дубли (${marksSummaryText(req.items, req.counts)})`;
   if (req.kind === "favorites") return `Избранное (${req.summary?.total || 0} карт.)`;
   if (req.kind === "db") return `Полная база (${fmt(req.sender_counts?.listings || 0)} объявл.)`;
@@ -3441,11 +5204,13 @@ function renderLanInboxHtml(inbox, compact = false) {
   return `<div class="${compact ? "lan-inbox-panel panel" : "lan-inbox-list"}">
     ${compact ? `<div class="lan-inbox-hdr"><b>Входящие по локальной сети (${inbox.length})</b><span class="meta">Подтвердите приём, чтобы добавить данные на это устройство</span></div>` : ""}
     ${inbox.map(req => {
-      const sub = req.kind === "db"
-        ? `объявл. ${fmt(req.sender_counts?.listings || 0)} · фото ${fmt(req.images_received || 0)} догружено / ${fmt(req.images_total || 0)} всего`
-        : req.kind === "marks"
-          ? `предлагают принять: ${marksSummaryText(req.items, req.counts)}`
-          : `новых ${req.summary?.new || 0} · в базе ${req.summary?.matched || 0} · дублей ${req.summary?.duplicate || 0}${req.summary?.stale ? ` · неактуальных ${req.summary.stale}` : ""}`;
+      const sub = req.kind === "session_share"
+        ? `регион: ${req.region_summary || "—"} · объявл. ${fmt(req.counts?.listings || 0)} · фото ${fmt(req.images_received || req.counts?.images || 0)}`
+        : req.kind === "db"
+          ? `объявл. ${fmt(req.sender_counts?.listings || 0)} · фото ${fmt(req.images_received || 0)} догружено / ${fmt(req.images_total || 0)} всего`
+          : req.kind === "marks"
+            ? `предлагают принять: ${marksSummaryText(req.items, req.counts)}`
+            : `новых ${req.summary?.new || 0} · в базе ${req.summary?.matched || 0} · дублей ${req.summary?.duplicate || 0}${req.summary?.stale ? ` · неактуальных ${req.summary.stale}` : ""}`;
       return `<div class="lan-inbox-row" data-req="${esc(req.req_id)}">
         <div class="lan-inbox-info">
           <b>${esc(lanReqKindTitle(req))}</b>
@@ -3482,6 +5247,52 @@ function bindLanInboxEvents(root, inboxList, afterChange, inLanModal = false) {
 
 function openLanAcceptModal(req, afterDone, inLanModal = false) {
   const fromLine = `<div class="imp-prev-from"><span>Отправитель: <b>${esc(req.from_device_name || "Устройство")}</b></span><span>Получено: <b>${dtt(req.received_at)}</b></span></div>`;
+  if (req.kind === "session_share") {
+    const inc = req.included || {}, cnt = req.counts || {};
+    const opt = (k, lbl, val, extra = "") => `<label class="lm-item"><input type="checkbox" class="lan-ss-opt" data-sk="${k}" ${inc[k] ? "checked" : "disabled"}><span class="lm-item-body"><b>${lbl}</b>${extra ? `<i>${extra}</i>` : ""}</span><span class="lm-counts">${inc[k] ? `<b>${fmt(val ?? 0)}</b>` : "не передано"}</span></label>`;
+    $("#modalBody").innerHTML = `<div class="imp-preview lan-accept" id="lanAcceptSessWin">
+      <h3>Принять сессию «${esc(req.session_name || "Новая сессия")}»</h3>
+      ${fromLine}
+      <div class="meta" style="margin:6px 0 8px">Регион: <b>${esc(req.region_summary || "—")}</b>. Настройки города, границ A/B/C, фильтров и сайтов принимаются всегда.</div>
+      <div class="lm-items">
+        ${opt("db", "База объявлений", cnt.listings, "История цен и объекты")}
+        ${opt("images", "Фотографии", req.images_received || cnt.images)}
+        ${opt("likes", "♥ Лайки (Избранное)", cnt.likes)}
+        ${opt("dislikes", "👎 Дизлайки (Скрытые)", cnt.dislikes)}
+        ${opt("notes", "✎ Заметки", cnt.notes)}
+        ${opt("merges", "🔗 Ручные объединения", cnt.merges)}
+      </div>
+      <label class="imp-prev-chk" style="margin-top:8px"><input type="checkbox" id="lanSsSwitch" checked><span>Переключиться на эту сессию сразу после принятия</span></label>
+      <div class="confirm-acts">
+        <button type="button" class="btn-sec" data-c="no">Отмена</button>
+        <button type="button" class="btn-sec danger" id="btnLanSsReject">Отклонить</button>
+        <button type="button" class="btn-pri" id="btnLanSsGo">${ICON.ok}Принять сессию</button>
+      </div>
+    </div>`;
+    $("#modal").classList.remove("hidden");
+    $('#modalBody [data-c="no"]').onclick = () => (inLanModal && afterDone ? afterDone() : closeModal());
+    $("#btnLanSsReject").onclick = async () => {
+      try {
+        await post(`/api/lan/inbox/${encodeURIComponent(req.req_id)}/reject`);
+        closeModal();
+        toast("ok", "Сессия отклонена", "Пакет удалён из очереди");
+        if (typeof afterDone === "function") await afterDone();
+      } catch (e) { toast("warn", "Не удалось отклонить", e.message); }
+    };
+    $("#btnLanSsGo").onclick = async () => {
+      const btn = $("#btnLanSsGo"); btn.disabled = true; btn.textContent = "Принимаю…";
+      const opts = { switch: !!$("#lanSsSwitch").checked };
+      $$("#lanAcceptSessWin .lan-ss-opt").forEach(c => { opts[`include_${c.dataset.sk}`] = !!c.checked; });
+      try {
+        const r = await post(`/api/lan/inbox/${encodeURIComponent(req.req_id)}/accept`, opts);
+        closeModal();
+        if (r.switched) await afterSessionChanged();
+        else await loadSessions();
+        toast("ok", `Сессия «${r.session_name}» принята`, `Объявлений: ${fmt(r.listings || 0)}, фото: ${fmt(r.images_copied || 0)}`);
+      } catch (e) { toast("warn", "Не удалось принять сессию", e.message); btn.disabled = false; btn.textContent = "Принять сессию"; }
+    };
+    return;
+  }
   if (req.kind === "cards") {
     const p = req.preview || {};
     const stat = (val, lbl, cls = "") => `<div class="imp-ps ${cls}"><b>${fmt(val)}</b><span>${lbl}</span></div>`;
@@ -3929,12 +5740,13 @@ function renderLanModalBody(st) {
             <div class="lan-peer-main">
               <span class="lan-pdot ${p.online ? "on" : ""}" title="${p.online ? "В сети" : (p.error || "Не в сети")}"></span>
               <div class="lan-peer-meta">
-                <b>${esc(p.name)}</b>
+                <b>${esc(p.name)}</b>${p.online ? (p.session_matches !== false ? `<span class="lan-sess-badge ok" title="Устройства работают в одной сессии">● Та же сессия</span>` : `<span class="lan-sess-badge diff" title="На устройстве открыта другая сессия">⚠ ${esc(p.session_name || "Другая сессия")}</span>`) : ""}
                 <span>${esc(p.ip)}:${p.port} · ${p.online ? `онлайн${p.rtt_ms != null ? ` (${p.rtt_ms} мс)` : ""}` : "не в сети"}${p.last_db_ts ? ` · база ${dtt(p.last_db_ts)}` : ""}${p.has_newer_db ? " · <b class=\"lan-newer-tag\">есть свежее сбор!</b>" : ""}</span>
               </div>
             </div>
             <div class="lan-peer-acts">
               ${p.has_newer_db ? `<button type="button" class="btn-pri sm lan-pull-db" data-pid="${esc(p.device_id)}" data-pname="${esc(p.name)}">Забрать базу</button>` : ""}
+              <button type="button" class="btn-sec sm lan-share-sess" data-pid="${esc(p.device_id)}" data-pname="${esc(p.name)}" title="Передать партнёру текущую сессию (регион, границы, фильтры + выборочно БД, фото и отметки)">🗂 Поделиться сессией…</button>
               <button type="button" class="btn-sec sm lan-pull-marks" data-pid="${esc(p.device_id)}" title="Тихо скачать к себе ♥ лайки, 👎 дизлайки, ✎ заметки и 🔗 дубли от партнёра (не беспокоя его)">⬇ Запросить отметки…</button>
               <button type="button" class="btn-sec sm lan-push-marks" data-pid="${esc(p.device_id)}" title="Предложить партнёру принять ваши ♥ лайки, 👎 дизлайки, ✎ заметки и 🔗 дубли">⬆ Отправить отметки…</button>
               <button type="button" class="btn-sec sm lan-send-db" data-pid="${esc(p.device_id)}" ${!p.online ? "title=\"Устройство не ответило на последний опрос\"" : ""}>Передать базу</button>
@@ -4314,6 +6126,7 @@ function renderLanModalBody(st) {
       toast("warn", "Не удалось передать базу", e.message || String(e));
     } finally { b.disabled = false; b.textContent = prev; }
   });
+  $$(".lan-share-sess").forEach(b => b.onclick = () => openLanShareSessionModal(b.dataset.pid, b.dataset.pname));
   $$(".lan-pull-marks").forEach(b => b.onclick = () => openLanMarksModal(b.dataset.pid, "pull"));
   $$(".lan-push-marks").forEach(b => b.onclick = () => openLanMarksModal(b.dataset.pid, "push"));
   $$(".lan-pull-db").forEach(b => b.onclick = () => pullDbFromPeer(b.dataset.pid, b.dataset.pname));
@@ -4830,7 +6643,7 @@ function openImportPreviewModal(path, prev) {
 // и расползается на два-три ряда, съедая высоту экрана. Сворачиваем по шагам, пока строка не поместится:
 // сначала «Тип», «Статус» и «Сортировка» становятся квадратными значками, потом «Ремонт», потом подписи
 // у кнопок справа и у «без координат». Что выбрано в свёрнутом фильтре, видно по кружку и подсказке.
-const TB_FOLD = [["fNewBox", "fStateBox", "fSortBox"], ["fRenoBox"]];
+const TB_FOLD = [["fNewBox", "fPropTypeBox", "fStateBox", "fSortBox"], ["fRenoBox"]];
 
 function fitToolbar() {
   const [top, row] = $$("#filters .tb-row");
@@ -4901,7 +6714,7 @@ function serializeFilters() {
     pmin: $("#fPmin").value, pmax: $("#fPmax").value, amin: $("#fAmin").value,
     kmin: $("#fKmin").value, kmax: $("#fKmax").value,
     ymin: $("#fYmin").value, ymax: $("#fYmax").value,
-    reno: $("#fReno").value, nb: $("#fNew").value, st: $("#fState").value,
+    reno: $("#fReno").value, nb: $("#fNew").value, propType: $("#fPropType")?.value || "", st: $("#fState").value,
     active: $("#fActive").checked, noCoords: $("#fNoCoords").checked, manual: $("#fManual").checked,
     liked: $("#fLiked").checked, hiddenOnly: $("#fHidden").checked, noDis: $("#fNoDis").checked,
     text: $("#fText").value, sort: $("#fSort").value,
@@ -4921,8 +6734,10 @@ function applyFilterState(s) {
   $("#fYmin").value = s.ymin ?? "";
   $("#fYmax").value = s.ymax ?? "";
   $("#fText").value = s.text ?? "";
-  for (const [id, keyName, def] of [["fReno", "reno", ""], ["fNew", "nb", ""], ["fState", "st", "pass"], ["fSort", "sort", "new"]]) {
-    const el = $(`#${id}`), val = s[keyName] ?? def;
+  for (const [id, keyName, def] of [["fReno", "reno", ""], ["fNew", "nb", ""], ["fPropType", "propType", ""], ["fState", "st", "pass"], ["fSort", "sort", "new"]]) {
+    const el = $(`#${id}`);
+    if (!el) continue;
+    const val = s[keyName] ?? def;
     el.value = [...el.options].some(o => o.value === val) ? val : def;
   }
   $("#fActive").checked = s.active !== false;
@@ -4962,7 +6777,7 @@ function sameFilterState(a, b) {
     pmin: String(s.pmin || ""), pmax: String(s.pmax || ""), amin: String(s.amin || ""),
     kmin: String(s.kmin || ""), kmax: String(s.kmax || ""),
     ymin: String(s.ymin || ""), ymax: String(s.ymax || ""),
-    reno: String(s.reno || ""), nb: String(s.nb || ""), st: String(s.st || "pass"),
+    reno: String(s.reno || ""), nb: String(s.nb || ""), propType: String(s.propType || ""), st: String(s.st || "pass"),
     active: s.active !== false, noCoords: !!s.noCoords, manual: !!s.manual, liked: !!s.liked, hiddenOnly: !!s.hiddenOnly,
     noDis: s.noDis !== false, text: String(s.text || "").trim(), sort: String(s.sort || "new"),
   });
@@ -4985,6 +6800,7 @@ function suggestPresetName(s) {
   if (s.ymin && s.ymax) parts.push(`${s.ymin}–${s.ymax} г.`);
   else if (s.ymin) parts.push(`от ${s.ymin} г.`);
   else if (s.ymax) parts.push(`до ${s.ymax} г.`);
+  if (s.propType) parts.push(PROP_TYPES[s.propType]?.label || s.propType);
   if (s.reno) parts.push($("#fReno").options[$("#fReno").selectedIndex]?.text || "");
   if (s.text) parts.push(s.text.trim());
   return (parts.filter(Boolean).join(" · ") || "Мой фильтр").slice(0, 32);
@@ -5053,7 +6869,7 @@ function resetFilters() {
   // по умолчанию всё включено, кроме посёлков, «без координат», «объединённых», «Избранного» и «Скрытых»; «исключить дизлайки» — включено
   $$("#filters input[type=checkbox]").forEach(i => i.checked = !(i.value === "C" || i.id === "fManual" || ["fNoCoords", "fLiked", "fHidden"].includes(i.id)));
   $("#fPmin").value = $("#fPmax").value = $("#fAmin").value = $("#fKmin").value = $("#fKmax").value = $("#fYmin").value = $("#fYmax").value = $("#fText").value = "";
-  $("#fReno").value = $("#fNew").value = ""; $("#fState").value = "pass"; $("#fSort").value = "new";
+  $("#fReno").value = $("#fNew").value = ""; if ($("#fPropType")) $("#fPropType").value = ""; $("#fState").value = "pass"; $("#fSort").value = "new";
   saveFilterState();
   renderPresets();
   render();
@@ -5112,7 +6928,15 @@ $("#btnStop").onclick = () => { post("/api/stop", {}); toast("warn", "Остан
 $("#jToggle").onclick = () => { $("#journal").classList.toggle("collapsed"); $("#jDot").classList.add("hidden"); };
 if ($("#lanBtn")) $("#lanBtn").onclick = () => openLanModal();
 if ($("#lanHistBtn")) $("#lanHistBtn").onclick = () => toggleLanDrawer();
-if ($("#lanDrawerBackdrop")) $("#lanDrawerBackdrop").onclick = () => closeLanDrawer();
+if ($("#lanDrawerBackdrop")) {
+  let _lanBdDown = false;
+  $("#lanDrawerBackdrop").addEventListener("mousedown", e => { _lanBdDown = (e.target === $("#lanDrawerBackdrop")); });
+  $("#lanDrawerBackdrop").addEventListener("click", e => {
+    const ok = _lanBdDown && e.target === $("#lanDrawerBackdrop");
+    _lanBdDown = false;
+    if (ok) closeLanDrawer();
+  });
+}
 document.addEventListener("keydown", e => {
   if (e.key === "Escape" && LAN_HIST_OPEN) {
     closeLanDrawer();
@@ -5172,8 +6996,45 @@ function goToCard(id) {
 }
 
 // старт — после загрузки всех скриптов (dash.js подключается после app.js)
+function openLanShareSessionModal(peerId, peerName) {
+  const sName = (SETTINGS && SETTINGS.session_name) || "Текущая сессия";
+  const rName = (SETTINGS && SETTINGS.region && SETTINGS.region.display_name) || "—";
+  $("#modalBody").innerHTML = `<div class="imp-preview" id="lanShareSessWin">
+    <h3>Поделиться сессией «${esc(sName)}»</h3>
+    <div class="meta" style="margin-bottom:8px">Получатель: <b>${esc(peerName || peerId)}</b> · Регион: <b>${esc(rName)}</b>. Границы A/B/C, фильтры и адреса сайтов передаются всегда.</div>
+    <div class="lm-items">
+      <label class="lm-item"><input type="checkbox" class="ls-opt" data-sk="include_db" checked><span class="lm-item-body"><b>База объявлений</b><i>Включая историю цен и объекты</i></span></label>
+      <label class="lm-item"><input type="checkbox" class="ls-opt" data-sk="include_images" checked><span class="lm-item-body"><b>Фотографии</b><i>Передаются вместе с базой</i></span></label>
+      <label class="lm-item"><input type="checkbox" class="ls-opt" data-sk="include_likes" checked><span class="lm-item-body"><b>♥ Лайки (Избранное)</b></span></label>
+      <label class="lm-item"><input type="checkbox" class="ls-opt" data-sk="include_dislikes" checked><span class="lm-item-body"><b>👎 Дизлайки (Скрытые)</b></span></label>
+      <label class="lm-item"><input type="checkbox" class="ls-opt" data-sk="include_notes" checked><span class="lm-item-body"><b>✎ Личные заметки</b></span></label>
+      <label class="lm-item"><input type="checkbox" class="ls-opt" data-sk="include_merges" checked><span class="lm-item-body"><b>🔗 Ручные объединения</b></span></label>
+    </div>
+    <div class="confirm-acts">
+      <button type="button" class="btn-sec" data-c="cancel">Отмена</button>
+      <button type="button" class="btn-pri" id="btnLanShareSessGo">Отправить сессию</button>
+    </div>
+  </div>`;
+  $("#modal").classList.remove("hidden");
+  $('#modalBody [data-c="cancel"]').onclick = () => openLanModal();
+  $("#btnLanShareSessGo").onclick = async () => {
+    const btn = $("#btnLanShareSessGo"); btn.disabled = true; btn.textContent = "Отправляю…";
+    const options = {};
+    $$("#lanShareSessWin .ls-opt").forEach(c => { options[c.dataset.sk] = !!c.checked; });
+    try {
+      const r = await post("/api/lan/share/session", { peer_id: peerId, options });
+      closeModal();
+      toast("ok", `Сессия «${r.session_name}» отправлена`, `Получателю «${r.peer.name}» отправлено объявл.: ${fmt(r.counts?.listings || 0)}, фото: ${fmt(r.sent_images || 0)}`);
+    } catch (e) {
+      toast("warn", "Не удалось передать сессию", e.message);
+      btn.disabled = false; btn.textContent = "Отправить сессию";
+    }
+  };
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
   const on = store.get("rw.sideMap", "1") !== "0";
+  SHOW_BC = store.get("rw.showBC", "0") === "1";
   $("#split").classList.toggle("with-map", on);
   $("#btnSide").classList.toggle("active", on);
   $("#btnGroup").classList.toggle("active", store.get("rw.group", "1") !== "0");
@@ -5182,6 +7043,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   $$("#theme button").forEach(b => b.classList.toggle("on", b.dataset.t === store.get("rw.theme", "")));
   renderSources({});
   await loadSettings();
+  await loadSessions();
+  const sBtn = $("#sessionBtn"), sMenu = $("#sessionMenu");
+  if (sBtn && sMenu) {
+    sBtn.onclick = ev => { ev.stopPropagation(); sMenu.classList.toggle("hidden"); if (!sMenu.classList.contains("hidden")) loadSessions(); };
+    document.addEventListener("click", ev => { if (!ev.target.closest("#sessionSwitcher")) sMenu.classList.add("hidden"); });
+  }
   try {
     for (const r of (await api("/api/runs")).reverse())
       LASTRUN[r.source] = { state: r.status, message: r.message, finished: r.finished, running: false, can_continue: !!r.can_continue, run_id: r.id };

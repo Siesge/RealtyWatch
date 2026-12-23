@@ -18,8 +18,16 @@
   <aside class="sidebar">
     <button class="brand" id="brand" title="О программе: автор, версия и лицензии">
       <img src="/static/icon.png" alt="">
-      <div><div class="brand-name">RealtyWatch</div><div class="brand-sub">Ялта · квартиры</div></div>
+      <div><div class="brand-name">RealtyWatch</div><div class="brand-sub" id="brandSub">Ялта · квартиры</div></div>
     </button>
+
+    <div class="session-sw" id="sessionSwitcher">
+      <button type="button" class="session-btn" id="sessionBtn" title="Переключить сессию (у каждой своя база, город и границы)">
+        <span class="session-btn-txt"><b id="sessionName">Ялта · квартиры</b><small id="sessionReg">Ялта</small></span>
+        <svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>
+      </button>
+      <div class="session-menu hidden" id="sessionMenu"></div>
+    </div>
 
     <nav class="nav">
       <button data-view="dashboard" class="active" title="Сводка рынка: цены, динамика, новые и снятые объявления, избранное"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Дашборд</button>
@@ -101,9 +109,9 @@
         <label class="like-toggle" title="Показать только объекты, отмеченные сердечком"><input type="checkbox" id="fLiked">
           <span><svg viewBox="0 0 24 24"><path d="M12 20s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7.2a4.3 4.3 0 0 1 7.5 2.6C19.5 15.4 12 20 12 20z"/></svg><b>Избранное</b> <em id="likeCount"></em></span></label>
         <div class="seg" id="zoneSeg">
-          <label title="Зона A — внутри красного круга с GeoZone_v1.jpg (радиус ~1 км). Число — объектов по текущим фильтрам"><input type="checkbox" name="zone" value="A" checked><span><i class="zdot A"></i>Круг <em id="zc-A"></em></span></label>
-          <label title="Зона B — город Ялта вне круга (по официальной границе города)"><input type="checkbox" name="zone" value="B" checked><span><i class="zdot B"></i>Ялта <em id="zc-B"></em></span></label>
-          <label title="Зона C — посёлки Большой Ялты: Ливадия, Массандра, Кореиз, Гурзуф и др."><input type="checkbox" name="zone" value="C"><span><i class="zdot C"></i>Посёлки <em id="zc-C"></em></span></label>
+          <label id="zl-lbl-A" title="Зона A — выделенная зона (круг или полигон). Число — объектов по текущим фильтрам"><input type="checkbox" name="zone" value="A" checked><span><i class="zdot A"></i><b id="zl-A">Круг</b> <em id="zc-A"></em></span></label>
+          <label id="zl-lbl-B" title="Зона B — город вне выделенной зоны"><input type="checkbox" name="zone" value="B" checked><span><i class="zdot B"></i><b id="zl-B">Ялта</b> <em id="zc-B"></em></span></label>
+          <label id="zl-lbl-C" title="Зона C — пригороды и посёлки в пределах внешней границы"><input type="checkbox" name="zone" value="C"><span><i class="zdot C"></i><b id="zl-C">Посёлки</b> <em id="zc-C"></em></span></label>
         </div>
         <div class="seg small" title="Число комнат">
           <label title="Однокомнатные"><input type="checkbox" name="rooms" value="1" checked><span>1 к</span></label>
@@ -124,6 +132,7 @@
         <label class="sel" id="fRenoBox" title="Вид ремонта по данным сайта или по описанию. «Указан» — любой явно указанный ремонт"><svg class="ic" viewBox="0 0 24 24"><path d="M4 7h10v4H4zM14 9h3a2 2 0 0 1 2 2v1M19 14v6h-4v-6z"/></svg><span>Ремонт</span><select id="fReno"><option value="">любой</option><option value="known">указан</option>
           <option value="design">дизайнерский</option><option value="euro">евро</option><option value="cosmetic">косметический</option>
           <option value="finish">чистовая</option><option value="old">старый</option></select></label>
+        <label class="sel" id="fPropTypeBox" title="Тип недвижимости"><svg class="ic" viewBox="0 0 24 24"><path d="M3 11 12 3l9 8M5 10v10h14V10"/></svg><span>Объект</span><select id="fPropType"><option value="">все типы</option><option value="flat">квартиры</option><option value="house">дома</option><option value="townhouse">таунхаусы</option><option value="dacha">дачи</option><option value="land">участки</option></select></label>
         <label class="sel" id="fNewBox" title="Вторичное жильё или новостройка"><svg class="ic" viewBox="0 0 24 24"><path d="M4 20V10.5L12 5l8 5.5V20M9.5 20v-5.5h5V20"/></svg><span>Тип</span><select id="fNew"><option value="">все</option><option value="0">вторичка</option><option value="1">новостройки</option></select></label>
         <label class="sel" id="fStateBox" title="«Прошли отсев» — подходят под параметры поиска; «отсеянные» — не подошли (причина на карточке)"><svg class="ic" viewBox="0 0 24 24"><path d="M4 5h16l-6 7.5V19l-4 2v-8.5z"/></svg><span>Статус</span><select id="fState"><option value="pass">прошли отсев</option><option value="excluded">отсеянные</option><option value="all">все</option></select></label>
         <label class="sel" id="fSortBox" title="Порядок карточек; в таблице порядок задаётся кликом по заголовку колонки"><svg class="ic" viewBox="0 0 24 24"><path d="M7 4.5v15M7 19.5l-3-3M7 19.5l3-3M17 19.5v-15M17 4.5l-3 3M17 4.5l3 3"/></svg><span>Сортировка</span><select id="fSort"><option value="new">сначала новые</option><option value="price">дешевле</option><option value="-price">дороже</option><option value="ppm">₽/м² ↑</option><option value="-area">площадь ↓</option></select></label>

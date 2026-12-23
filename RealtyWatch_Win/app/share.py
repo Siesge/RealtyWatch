@@ -14,12 +14,31 @@ import html
 import json
 from pathlib import Path
 
-from . import dedupe, images
+from . import dedupe, images, settings
 from .paths import WEB
 
 SRC = {"cian": "ЦИАН", "avito": "Авито", "yandex": "Яндекс"}
 ZONE = {"A": "Красный круг", "B": "Остальная Ялта", "C": "Посёлки Большой Ялты"}
 ZONE_SHORT = {"A": "Круг", "B": "Ялта", "C": "Посёлок"}
+
+
+def _zone_labels(cfg=None):
+    reg = (cfg or settings.load()).get("region") or {}
+    za = reg.get("zone_a") or {}
+    zb = reg.get("zone_b") or {}
+    zc = reg.get("zone_c") or {}
+    zone = {
+        "A": za.get("label") or ZONE["A"],
+        "B": zb.get("label") or ZONE["B"],
+        "C": zc.get("label") or ZONE["C"],
+    }
+    short = {
+        "A": za.get("short_label") or ZONE_SHORT["A"],
+        "B": zb.get("short_label") or ZONE_SHORT["B"],
+        "C": zc.get("short_label") or ZONE_SHORT["C"],
+    }
+    in_name = reg.get("in_name") or reg.get("display_name") or "Ялте"
+    return zone, short, in_name
 RENO = {"design": "дизайнерский ремонт", "euro": "евроремонт", "cosmetic": "косметический ремонт",
         "old": "старый ремонт", "finish": "чистовая отделка", "none": "без ремонта", "any": "с ремонтом"}
 RENO_RANK = {"design": 6, "euro": 5, "cosmetic": 4, "finish": 3, "old": 2, "any": 1}
@@ -186,6 +205,7 @@ def liked_objects(con):
             "note": note,
             "first_seen": min(i["first_seen"] for i in items),
             "zone": p["zone"], "rooms": p["rooms"], "area": area, "floor": p["floor"], "floors": p["floors"],
+            "property_type": p.get("property_type") or "flat", "plot_area": p.get("plot_area"),
             "address": (p["address"] or next((i["address"] for i in items if i["address"]), "")) if manual_merged
             else (sorted((i["address"] for i in items if i["address"]), key=len, reverse=True)[0]
                   if any(i["address"] for i in items) else ""),
@@ -460,6 +480,9 @@ def page(con, objs=None):
     """Весь файл одной строкой: стили, шрифты, фото, разметка и скрипт внутри."""
     objs = liked_objects(con) if objs is None else objs
     today = datetime.date.today()
+    z_labels, z_short, in_name = _zone_labels()
+    global ZONE, ZONE_SHORT
+    ZONE, ZONE_SHORT = z_labels, z_short
     cards = "".join(_card(o, n) for n, o in enumerate(objs))
     head = "".join(f'<th data-k="{k}" data-t="{t}" class="{"num" if num else ""}">{t}</th>' for k, t, _, num in COLS)
     rows = "".join(f'<tr data-i="{n}" class="{"excl" if o["excluded"] else ""}">'
@@ -481,7 +504,7 @@ def page(con, objs=None):
 </head>
 <body class="share" data-v="cards">
 <header class="share-head">
-  <div><h1>Избранные квартиры в Ялте</h1>
+  <div><h1>Избранные квартиры — {e(in_name)}</h1>
     <p>{len(objs)} {plural(len(objs), "объект", "объекта", "объектов")} · выгружено {today.day} {MONTHS[today.month - 1]} {today.year} · RealtyWatch</p></div>
   <div class="share-views"><button class="toggle active" data-v="cards">Плитки</button><button class="toggle" data-v="table">Таблица</button></div>
 </header>

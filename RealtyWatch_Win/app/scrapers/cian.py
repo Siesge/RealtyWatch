@@ -29,6 +29,19 @@ REPAIR = {1: ("none", "без ремонта"), 2: ("cosmetic", "космети�
 # переставляет их: одни приходят дважды, другие ни разу (11 ноября: заявлено 418, собрано 371).
 # По цене порядок для всех страниц один и тот же.
 SORT = "price_object_order"
+# Коды типов загородной недвижимости ЦИАН (suburbansale / object_type)
+SUBURBAN_OBJECT_TYPES = {"house": 1, "dacha": 2, "land": 3, "townhouse": 4}
+_CATEGORY_TO_PT = {
+    "flatSale": "flat",
+    "newBuildingFlatSale": "flat",
+    "flatShareSale": "flat",
+    "houseSale": "house",
+    "cottageSale": "house",
+    "houseShareSale": "house",
+    "townhouseSale": "townhouse",
+    "dachaSale": "dacha",
+    "landSale": "land",
+}
 # Статусы страницы объявления, которые однозначно означают «не в продаже»
 STATUS = {"deactivated": "снято с публикации", "removed": "удалено", "draft": "черновик", "blocked": "заблокировано",
           "refused": "отклонено модерацией", "sold": "продано"}
@@ -195,19 +208,73 @@ class Cian(Scraper):
             return True
         return "/sale/" in (url or "") and ("Страница не найдена" in html or "Объявление удалено" in html)
 
-    def _json_query(self, page, repair=None):
+    def _regions_list(self):
+        raw = self.site.get("regions")
+        if isinstance(raw, list) and raw:
+            return [int(x) for x in raw if str(x).isdigit()]
+        return [int(self.site["region"])]
+
+    def _json_query(self, page, repair=None, kind="flat", object_types=None):
         f = self.cfg["filters"]
+        if kind == "suburban":
+            q = {
+                "_type": "suburbansale",
+                "engine_version": {"type": "term", "value": 2},
+                "region": {"type": "terms", "value": self._regions_list()},
+                "currency": {"type": "term", "value": 2},
+                "page": {"type": "term", "value": page},
+                "sort": {"type": "term", "value": SORT},
+            }
+            if object_types:
+                q["object_type"] = {"type": "terms", "value": list(object_types)}
+            pr_rng = {}
+            if f.get("price_min") is not None:
+                pr_rng["gte"] = f["price_min"]
+            if f.get("price_max") is not None:
+                pr_rng["lte"] = f["price_max"]
+            if pr_rng:
+                q["price"] = {"type": "range", "value": pr_rng}
+            if object_types != [SUBURBAN_OBJECT_TYPES["land"]]:
+                ar_rng = {}
+                if f.get("area_min") is not None:
+                    ar_rng["gte"] = f["area_min"]
+                if f.get("area_max") is not None:
+                    ar_rng["lte"] = f["area_max"]
+                if ar_rng:
+                    q["total_area"] = {"type": "range", "value": ar_rng}
+            st_rng = {}
+            if f.get("plot_area_min") is not None:
+                st_rng["gte"] = f["plot_area_min"]
+            if f.get("plot_area_max") is not None:
+                st_rng["lte"] = f["plot_area_max"]
+            if st_rng:
+                q["site_area"] = {"type": "range", "value": st_rng}
+            return q
+
         q = {
             "_type": "flatsale",
             "engine_version": {"type": "term", "value": 2},
-            "region": {"type": "terms", "value": [self.site["region"]]},
-            "price": {"type": "range", "value": {"gte": f["price_min"], "lte": f["price_max"]}},
+            "region": {"type": "terms", "value": self._regions_list()},
             "currency": {"type": "term", "value": 2},
-            "room": {"type": "terms", "value": f["rooms"]},
-            "total_area": {"type": "range", "value": {"gte": f["area_min"]}},
             "page": {"type": "term", "value": page},
             "sort": {"type": "term", "value": SORT},
         }
+        pr_rng = {}
+        if f.get("price_min") is not None:
+            pr_rng["gte"] = f["price_min"]
+        if f.get("price_max") is not None:
+            pr_rng["lte"] = f["price_max"]
+        if pr_rng:
+            q["price"] = {"type": "range", "value": pr_rng}
+        if f.get("rooms"):
+            q["room"] = {"type": "terms", "value": list(f["rooms"])}
+        ar_rng = {}
+        if f.get("area_min") is not None:
+            ar_rng["gte"] = f["area_min"]
+        if f.get("area_max") is not None:
+            ar_rng["lte"] = f["area_max"]
+        if ar_rng:
+            q["total_area"] = {"type": "range", "value": ar_rng}
         if repair:
             q["repair"] = {"type": "terms", "value": [repair]}
         # Основная выдача идёт без фильтра по ремонту: иначе пропали бы квартиры, где вид ремонта не указан.
@@ -216,13 +283,46 @@ class Cian(Scraper):
         return q
 
     def _page_host(self):
+        host = str(self.site.get("host") or "").strip()
+        if host:
+            return host
         return "krym.cian.ru" if self.site.get("region") == 184739 else "www.cian.ru"
 
-    def _page_url(self, page, repair=None):
+    def _page_url(self, page, repair=None, kind="flat", object_types=None):
         f = self.cfg["filters"]
-        p = [("deal_type", "sale"), ("engine_version", 2), ("offer_type", "flat"), ("region", self.site["region"]),
-             ("minprice", f["price_min"]), ("maxprice", f["price_max"]), ("mintarea", f["area_min"])]
-        p += [(f"room{r}", 1) for r in f["rooms"]]
+        if kind == "suburban":
+            p = [("deal_type", "sale"), ("engine_version", 2), ("offer_type", "suburban"), ("region", self._regions_list()[0])]
+            for idx, ot in enumerate(object_types or []):
+                p.append((f"object_type[{idx}]", ot))
+            if f.get("price_min") is not None:
+                p.append(("minprice", f["price_min"]))
+            if f.get("price_max") is not None:
+                p.append(("maxprice", f["price_max"]))
+            if object_types != [SUBURBAN_OBJECT_TYPES["land"]]:
+                if f.get("area_min") is not None:
+                    p.append(("mintarea", f["area_min"]))
+                if f.get("area_max") is not None:
+                    p.append(("maxtarea", f["area_max"]))
+            if f.get("plot_area_min") is not None:
+                p.append(("minsite", f["plot_area_min"]))
+            if f.get("plot_area_max") is not None:
+                p.append(("maxsite", f["plot_area_max"]))
+            p.append(("sort", SORT))
+            if page > 1:
+                p.append(("p", page))
+            return f"https://{self._page_host()}/cat.php?" + urlencode(p)
+
+        p = [("deal_type", "sale"), ("engine_version", 2), ("offer_type", "flat"), ("region", self._regions_list()[0])]
+        if f.get("price_min") is not None:
+            p.append(("minprice", f["price_min"]))
+        if f.get("price_max") is not None:
+            p.append(("maxprice", f["price_max"]))
+        if f.get("area_min") is not None:
+            p.append(("mintarea", f["area_min"]))
+        if f.get("area_max") is not None:
+            p.append(("maxtarea", f["area_max"]))
+        if f.get("rooms"):
+            p += [(f"room{r}", 1) for r in f["rooms"]]
         p.append(("sort", SORT))
         if repair:
             p.append(("repair[0]", repair))
@@ -230,14 +330,15 @@ class Cian(Scraper):
             p.append(("p", page))
         return f"https://{self._page_host()}/cat.php?" + urlencode(p)
 
-    def _load(self, page, repair=None):
-        url = self._page_url(page, repair)
+    def _load(self, page, repair=None, kind="flat", object_types=None):
+        url = self._page_url(page, repair) if kind == "flat" else self._page_url(page, repair, kind=kind, object_types=object_types)
         ref = f"https://{self._page_host()}/"
 
         def via_http():
             if not self._api_blocked:
                 try:
-                    r = self.http.post(API, json={"jsonQuery": self._json_query(page, repair)},
+                    jq = self._json_query(page, repair) if kind == "flat" else self._json_query(page, repair, kind=kind, object_types=object_types)
+                    r = self.http.post(API, json={"jsonQuery": jq},
                                        headers={"Origin": "https://www.cian.ru", "Referer": "https://www.cian.ru/"})
                     d = r.json().get("data") or {}
                     if "offersSerialized" not in d:
@@ -420,24 +521,54 @@ class Cian(Scraper):
             if not ck.get("use_browser"):
                 self.log("HTTP ЦИАН блокировался менее 12 ч назад — сразу открываю браузер")
         limit = self.site.get("max_pages", 40)
-        mode_kind = ck.get("cian_mode")
-        if mode_kind == "incremental":
-            known = ck.get("known") or self._known_repairs() or {}
-            self._known_extra_ids = set(ck.get("known_extra_ids") or ())
-            yield from self._listings_incremental(limit, known)
-        elif mode_kind == "full":
-            yield from self._listings_full(limit)
-        else:
-            known = self._known_repairs()
-            if known:
-                ck["cian_mode"] = "incremental"
-                ck["known"] = known
-                ck["known_extra_ids"] = sorted(getattr(self, "_known_extra_ids", set()))
+        pts = list((self.cfg.get("filters") or {}).get("property_types") or ["flat"])
+        want_flat = "flat" in pts
+        sub_types = [SUBURBAN_OBJECT_TYPES[p] for p in pts if p in SUBURBAN_OBJECT_TYPES]
+        if want_flat:
+            mode_kind = ck.get("cian_mode")
+            if mode_kind == "incremental":
+                known = ck.get("known") or self._known_repairs() or {}
+                self._known_extra_ids = set(ck.get("known_extra_ids") or ())
                 yield from self._listings_incremental(limit, known)
-            else:
-                ck["cian_mode"] = "full"
+            elif mode_kind == "full":
                 yield from self._listings_full(limit)
+            else:
+                known = self._known_repairs()
+                if known:
+                    ck["cian_mode"] = "incremental"
+                    ck["known"] = known
+                    ck["known_extra_ids"] = sorted(getattr(self, "_known_extra_ids", set()))
+                    yield from self._listings_incremental(limit, known)
+                else:
+                    ck["cian_mode"] = "full"
+                    yield from self._listings_full(limit)
+        if sub_types:
+            yield from self._listings_suburban(limit, sub_types, finish_run=not want_flat)
         ck["pass_finished"] = True
+
+    def _listings_suburban(self, limit, object_types, finish_run=False):
+        page = 1
+        pages = 1
+        seen = set()
+        total = None
+        while page <= pages and page <= limit:
+            offers, tot = self._load(page, kind="suburban", object_types=object_types)
+            if tot is not None:
+                total = tot
+                pages = self._count(tot)
+            self.log(f"загородная ЦИАН, страница {page}/{pages}: {len(offers)} объявлений")
+            for o in offers:
+                sid = str(o.get("cianId") or o.get("id"))
+                if sid not in seen:
+                    seen.add(sid)
+                    yield self._normalize(o, in_main=True, default_pt="house")
+            if not offers:
+                break
+            page += 1
+            if page <= pages and page <= limit:
+                self.wait()
+        if finish_run:
+            self.finish(page, pages, limit, len(seen), total)
 
     def _listings_full(self, limit):
         ck = self.checkpoint
@@ -683,14 +814,23 @@ class Cian(Scraper):
             return "removed", f"на ЦИАН статус объявления «{STATUS.get(status) or 'в архиве'}»", price
         return None, None, None  # незнакомый статус — не гадаем
 
-    def _normalize(self, o, in_main=True):
+    def _normalize(self, o, in_main=True, default_pt="flat"):
         bt = o.get("bargainTerms") or {}
         geo = o.get("geo") or {}
         c = geo.get("coordinates") or {}
         b = o.get("building") or {}
         desc = o.get("description") or ""
+        cat = str(o.get("category") or "")
+        prop_type = _CATEGORY_TO_PT.get(cat, default_pt)
         rooms = 0 if o.get("flatType") == "studio" else o.get("roomsCount")
         area = to_float(o.get("totalArea"))
+        plot_area = None
+        land = o.get("land")
+        if isinstance(land, dict) and land.get("area") is not None:
+            lv = to_float(land.get("area"))
+            if lv is not None:
+                unit = str(land.get("areaUnitType") or "").lower()
+                plot_area = round(lv * 100.0, 2) if "hectar" in unit or "га" in unit else (round(lv / 100.0, 2) if "meter" in unit or "м" in unit else lv)
         price = to_int(bt.get("priceRur") or bt.get("price"))
         sid = str(o.get("cianId") or o.get("id"))
         repair = (getattr(self, "repairs", None) or {}).get(sid)
@@ -707,15 +847,29 @@ class Cian(Scraper):
         user = o.get("user") or {}
         seller = "owner" if o.get("isByHomeowner") else ("developer" if o.get("fromDeveloper") else ("agent" if user.get("isAgent") else None))
         photos = o.get("photos") or []
+        if prop_type == "land":
+            title = f"Участок {plot_area} сот." if plot_area else "Земельный участок"
+        elif prop_type != "flat":
+            lbl_pt = {"house": "Дом", "townhouse": "Таунхаус", "dacha": "Дача"}.get(prop_type, "Дом")
+            tparts = [lbl_pt]
+            if area:
+                tparts.append(f"{area} м²")
+            if plot_area:
+                tparts.append(f"уч. {plot_area} сот.")
+            title = ", ".join(tparts)
+        else:
+            title = f"{'Студия' if rooms == 0 else f'{rooms}-к. квартира'}, {area} м², {o.get('floorNumber')}/{b.get('floorsCount')} эт."
         return {
             "source": self.name,
             "source_id": sid,
             "url": (o.get("fullUrl") or "").split("?")[0],
-            "title": f"{'Студия' if rooms == 0 else f'{rooms}-к. квартира'}, {area} м², {o.get('floorNumber')}/{b.get('floorsCount')} эт.",
+            "title": title,
             "price": price,
             "price_m2": round(price / area) if price and area else None,
             "rooms": rooms,
             "area": area,
+            "plot_area": plot_area,
+            "property_type": prop_type,
             "living_area": to_float(o.get("livingArea")),
             "kitchen_area": to_float(o.get("kitchenArea")),
             "floor": o.get("floorNumber"),

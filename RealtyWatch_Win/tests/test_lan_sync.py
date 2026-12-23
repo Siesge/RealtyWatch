@@ -188,12 +188,20 @@ import os
 from pathlib import Path
 logging.getLogger().addHandler(logging.NullHandler())
 import uvicorn
-from app import db, exchange, images, lan_sync, runlog, server, settings, transfer
+from app import db, exchange, images, lan_sync, runlog, server, sessions, settings, transfer
 
 d = Path(os.environ["RW_PEER_DIR"])
 d.mkdir(parents=True, exist_ok=True)
 db.DB_FILE = d / "realty.db"
 settings.SETTINGS_FILE = d / "settings.json"
+settings.DEVICE_FILE = d / "device.json"
+sessions.SESSIONS_FILE = d / "sessions.json"
+sessions.BASE_DB_DIR = d
+sessions.BASE_LOGS_DIR = d / "logs"
+sessions.BASE_DATA_DIR = d / "data"
+sessions.manager.reset_cache()
+lan_sync.DEVICE_PEERS_FILE = d / "device_peers.json"
+lan_sync.SESSION_INBOX_DIR = d / "lan_session_inbox"
 images.IMAGES = transfer.IMAGES = d / "images"
 transfer.BACKUPS = d / "backups"
 transfer.DB_DIR = d
@@ -569,7 +577,7 @@ class LanDualPeerIntegrationTests(Case):
             cb.close()
 
         # Повторная отправка БД с copy_filters_zone=True перенимает только filters/zone, не трогая lan-настройки B
-        cfg_b_before = json.loads((self.peer_b.dir / "settings.json").read_text(encoding="utf-8"))
+        dev_b_before = json.loads((self.peer_b.dir / "device.json").read_text(encoding="utf-8"))
         server.lan_send_db({"peer_id": peer_b_id})
         _, b_stat2 = _ui_call(self.peer_b.ui_port, "GET", "/api/lan/status")
         req_db2 = b_stat2["inbox"][0]
@@ -580,10 +588,11 @@ class LanDualPeerIntegrationTests(Case):
         self.assertEqual(st_acc2, 200)
         self.assertTrue(acc_db2["filters_copied"])
         cfg_b_after = json.loads((self.peer_b.dir / "settings.json").read_text(encoding="utf-8"))
+        dev_b_after = json.loads((self.peer_b.dir / "device.json").read_text(encoding="utf-8"))
         self.assertEqual(cfg_b_after["filters"]["price_max"], 22_000_000)
-        self.assertEqual(cfg_b_after["lan"]["device_name"], cfg_b_before["lan"]["device_name"])
-        self.assertEqual(cfg_b_after["lan"]["port"], cfg_b_before["lan"]["port"])
-        self.assertEqual(cfg_b_after["lan"]["device_id"], cfg_b_before["lan"]["device_id"])
+        self.assertEqual(dev_b_after["lan"]["device_name"], dev_b_before["lan"]["device_name"])
+        self.assertEqual(dev_b_after["lan"]["port"], dev_b_before["lan"]["port"])
+        self.assertEqual(dev_b_after["lan"]["device_id"], dev_b_before["lan"]["device_id"])
 
 
 class LanStage4LiveAndSpotlightTests(Case):

@@ -76,7 +76,7 @@ def _start_server(port):
     return server
 
 
-TITLE = "RealtyWatch — квартиры в Ялте"
+TITLE = "RealtyWatch"
 
 
 def _light_theme():
@@ -339,6 +339,8 @@ def main():
     if lock is None:
         _message("RealtyWatch уже запущен.")
         return
+    from . import sessions
+    sessions.manager.ensure_initialized()
     cfg = settings.load()
     server_only = "--server" in sys.argv
     port = cfg["server"]["port"] if server_only else _free_port(cfg["server"]["port"])

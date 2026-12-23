@@ -46,7 +46,7 @@ def preview(con, date_from=None, date_to=None):
     }
 
 
-def _reexclude(con, src, sid, filters):
+def _reexclude(con, src, sid, filters, region=None):
     """Заново считает отсев объявления. С «уехавшей» ценой неудачного сбора объявление могло выпасть
     из поиска («цена 4 000 000»), и после возврата цены отсев нужно пересчитать — иначе объявление
     останется вне статистики и графиков до следующего сбора или кнопки «Сохранить и пересчитать»."""
@@ -55,7 +55,7 @@ def _reexclude(con, src, sid, filters):
         return
     item = dict(row)
     item["flags"] = {}
-    reasons = rules.evaluate(item, filters)
+    reasons = rules.evaluate(item, filters, region=region)
     con.execute("UPDATE listings SET excluded=?, flags=? WHERE source=? AND source_id=?",
                 ("; ".join(reasons) or None, json.dumps(item["flags"], ensure_ascii=False), src, sid))
 
@@ -82,7 +82,9 @@ def _delete_window(con, lo, hi, source=None):
     con.execute(f"DELETE FROM price_history WHERE ts BETWEEN ? AND ?{s}{non_imp}", (lo, hi, *a))
     # цена объявления после удаления истории за период: видели позже периода — нынешняя цена верна,
     # её запись в истории ставится сразу после периода; не видели — возвращается последняя цена до периода
-    filters = settings.load()["filters"]
+    cfg_now = settings.load()
+    filters = cfg_now["filters"]
+    region = cfg_now.get("region")
     for src, sid in touched:
         row = con.execute("SELECT price, area, last_seen FROM listings WHERE source=? AND source_id=?", (src, sid)).fetchone()
         if row is None:
@@ -96,7 +98,7 @@ def _delete_window(con, lo, hi, source=None):
             price = hist[-1]["price"]
             con.execute("UPDATE listings SET price=?, price_m2=? WHERE source=? AND source_id=?",
                         (price, round(price / row["area"]) if price and row["area"] else None, src, sid))
-            _reexclude(con, src, sid, filters)
+            _reexclude(con, src, sid, filters, region=region)
 
 
 def purge(date_from=None, date_to=None):

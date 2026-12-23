@@ -20,7 +20,7 @@ os.environ.setdefault("RW_LOGS_DIR", str(TMP_ROOT / "logs"))
 os.environ.setdefault("RW_NO_UPDATER", "1")
 os.environ.setdefault("RW_NO_UPDATE_SPLASH", "1")
 
-from app import alerts, db, human, images, net, paths, runlog, settings, tiles, transfer, updater  # noqa: E402
+from app import alerts, db, human, images, lan_sync, net, paths, regions, runlog, sessions, settings, tiles, transfer, updater  # noqa: E402
 from app import runner  # noqa: E402
 
 os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(paths.BROWSERS))
@@ -28,6 +28,7 @@ os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(paths.BROWSERS))
 _REQUEST = net.Http.request
 _TILE_FETCH = tiles._fetch_url
 _UPDATER_FETCH = updater._fetch_bytes
+_REGIONS_FETCH = regions._http_get_json
 
 
 def _local_only(self, method, url, **kw):
@@ -48,6 +49,12 @@ def _local_updater_only(url, accept="*/*", timeout=updater.HTTP_TIMEOUT_SEC, max
     return _UPDATER_FETCH(url, accept=accept, timeout=timeout, max_bytes=max_bytes)
 
 
+def _local_regions_only(url, timeout=10):
+    if not str(url).startswith("http://127.0.0.1"):
+        raise OSError(f"тест обратился к внешнему гео-API: {url}")
+    return _REGIONS_FETCH(url, timeout=timeout)
+
+
 def _no_real_browser(self):
     raise AssertionError("тест запустил браузер с настоящим профилем — подмените загрузку страницы")
 
@@ -55,6 +62,7 @@ def _no_real_browser(self):
 net.Http.request = _local_only
 tiles._fetch_url = _local_tile_only
 updater._fetch_bytes = _local_updater_only
+regions._http_get_json = _local_regions_only
 net.Browser.start = _no_real_browser
 
 
@@ -107,9 +115,19 @@ def isolate(test):
     db.DB_FILE = d / "realty.db"
     db.reset()
     settings.SETTINGS_FILE = d / "settings.json"
+    settings.DEVICE_FILE = d / "device.json"
+    sessions.SESSIONS_FILE = d / "sessions.json"
+    sessions.BASE_DB_DIR = d
+    sessions.BASE_LOGS_DIR = d / "logs"
+    sessions.BASE_DATA_DIR = d / "data"
+    sessions.manager.reset_cache()
+    lan_sync.DEVICE_PEERS_FILE = d / "device_peers.json"
+    lan_sync.SESSION_INBOX_DIR = d / "lan_session_inbox"
+    lan_sync.reset_runtime_cache()
     net.PROFILES = d / "profiles"
     runlog.redirect_logs_dir(d)
     runner.manager.journal.clear()
+    runner.manager.reset_for_session("yalta-default")
     images.IMAGES = transfer.IMAGES = d / "images"
     tiles.TILES = d / "tiles"
     transfer.BACKUPS, transfer.DB_DIR = d / "backups", d
@@ -117,7 +135,7 @@ def isolate(test):
     updater.DATA_DIR = d / "data"
     updater.APP_ROOT = d / "app_root"
     (updater.APP_ROOT / "app").mkdir(parents=True, exist_ok=True)
-    for p in (db.DB_FILE, settings.SETTINGS_FILE, images.IMAGES, tiles.TILES, transfer.BACKUPS, alerts.FILE, runlog.LOGS_DIR, runlog.RUNS_DIR, updater.DATA_DIR, updater.APP_ROOT):
+    for p in (db.DB_FILE, settings.SETTINGS_FILE, settings.DEVICE_FILE, sessions.SESSIONS_FILE, sessions.BASE_DB_DIR, sessions.BASE_LOGS_DIR, sessions.BASE_DATA_DIR, lan_sync.DEVICE_PEERS_FILE, lan_sync.SESSION_INBOX_DIR, images.IMAGES, tiles.TILES, transfer.BACKUPS, alerts.FILE, runlog.LOGS_DIR, runlog.RUNS_DIR, updater.DATA_DIR, updater.APP_ROOT):
         assert TMP_ROOT in Path(p).parents, f"тест работает вне временной папки: {p}"
     images.repair = lambda *a, **k: None
     runner.pause = lambda *a, **k: None

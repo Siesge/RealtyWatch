@@ -100,6 +100,28 @@ class CloseButton(Case):
         self.assertEqual(t.notified, ["RealtyWatch свёрнут в трей"], "уведомление — только в первый раз за запуск")
         self.assertEqual(t.window.hidden, 2, "окно уходит в трей каждый раз")
 
+    def test_hint_only_once_across_restarts_and_settings_saves(self):
+        t1 = FakeTray()
+        t1.hide()
+        deadline = time.time() + 2
+        while not t1.notified and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(t1.notified, ["RealtyWatch свёрнут в трей"])
+        self.assertIs(settings.load()["ui"]["tray_hint_shown"], True)
+
+        # Устаревшее сохранение настроек с tray_hint_shown=False не должно сбрасывать флаг
+        cfg = settings.load()
+        cfg["ui"]["tray_hint_shown"] = False
+        settings.save(cfg)
+        self.assertIs(settings.load()["ui"]["tray_hint_shown"], True)
+
+        # «Перезапуск» приложения: новый экземпляр Tray не показывает уведомление повторно
+        t2 = FakeTray()
+        t2.hide()
+        time.sleep(0.08)
+        self.assertEqual(t2.notified, [], "после перезапуска уведомление о сворачивании не должно появляться снова")
+        self.assertEqual(t2.window.hidden, 1)
+
     def test_open_from_tray_keeps_window_as_it_was(self):
         """Открытие из трея не меняет размер окна: развёрнутое остаётся развёрнутым, обычное — на своём месте.
         restore() из pywebview ставит обычный размер всегда, поэтому звать его нельзя; свёрнутое в панель

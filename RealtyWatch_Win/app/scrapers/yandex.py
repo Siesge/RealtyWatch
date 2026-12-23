@@ -75,18 +75,45 @@ class Yandex(Scraper):
             or "OffersSerp" in html
         )
 
-    def _page_url(self, index, price_min=None, price_max=None):
+    def _page_url(self, index, price_min=None, price_max=None, category="flat"):
         f = self.cfg["filters"]
-        lo = f["price_min"] if price_min is None else price_min
-        hi = f["price_max"] if price_max is None else price_max
-        p = [("priceMin", lo), ("priceMax", hi), ("areaMin", f["area_min"])]
-        p += [("roomsTotal", r) for r in f["rooms"]]
+        lo = f.get("price_min") if price_min is None else price_min
+        hi = f.get("price_max") if price_max is None else price_max
+        p = []
+        if lo is not None:
+            p.append(("priceMin", lo))
+        if hi is not None:
+            p.append(("priceMax", hi))
+        if category != "land":
+            if f.get("area_min") is not None:
+                p.append(("areaMin", f["area_min"]))
+            if f.get("area_max") is not None:
+                p.append(("areaMax", f["area_max"]))
+        if category in ("house", "land"):
+            if f.get("plot_area_min") is not None:
+                p.append(("lotAreaMin", f["plot_area_min"]))
+            if f.get("plot_area_max") is not None:
+                p.append(("lotAreaMax", f["plot_area_max"]))
+        if category == "flat" and f.get("rooms"):
+            p += [("roomsTotal", r) for r in f["rooms"]]
         # Сортировка по дате обязательна: в выдаче «по релевантности» платные объявления повторяются
         # на каждой странице (одно и то же до 14 раз) и вытесняют ~15% обычных — они терялись и считались снятыми
         p.append(("sort", "DATE_DESC"))
         if index > 0:
             p.append(("page", index + 1))  # в URL нумерация с 1, page=2 — вторая страница
-        return f"https://realty.yandex.ru/{self.site['region_path']}/kupit/kvartira/?" + urlencode(p)
+        cat_path = {"flat": "kvartira", "house": "dom", "land": "uchastok"}.get(category, "kvartira")
+        return f"https://realty.yandex.ru/{self.site['region_path']}/kupit/{cat_path}/?" + urlencode(p)
+
+    def _selected_categories(self):
+        pts = list((self.cfg.get("filters") or {}).get("property_types") or ["flat"])
+        cats = []
+        if "flat" in pts:
+            cats.append("flat")
+        if any(x in pts for x in ("house", "townhouse", "dacha")):
+            cats.append("house")
+        if "land" in pts:
+            cats.append("land")
+        return cats or ["flat"]
 
     def _fetch_state(self, url):
         def via_http():
@@ -108,8 +135,8 @@ class Yandex(Scraper):
 
         return self.fetch(via_http, via_browser)
 
-    def _load(self, index, price_min=None, price_max=None):
-        url = self._page_url(index, price_min=price_min, price_max=price_max)
+    def _load(self, index, price_min=None, price_max=None, category="flat"):
+        url = self._page_url(index, price_min=price_min, price_max=price_max, category=category)
         st = self._fetch_state(url)
         if not st:
             self.snapshot_last("нет INITIAL_STATE")
@@ -122,11 +149,21 @@ class Yandex(Scraper):
         return so.get("entities") or [], pager
 
     def listings(self):
-        ck = self.checkpoint
-        if ck.get("pass_finished"):
+        cats = self._selected_categories()
+        if len(cats) == 1 and cats[0] == "flat":
+            yield from self._listings_category("flat", use_checkpoint=True)
+            return
+        for cat in cats:
+            self.log(f"категория Яндекс: {cat}")
+            yield from self._listings_category(cat, use_checkpoint=False)
+
+    def _listings_category(self, category="flat", use_checkpoint=True):
+        ck = self.checkpoint if use_checkpoint else {}
+        if use_checkpoint and ck.get("pass_finished"):
             ck.clear()
         f = self.cfg["filters"]
-        root_lo, root_hi = int(f["price_min"]), int(f["price_max"])
+        root_lo = int(f["price_min"]) if f.get("price_min") is not None else 0
+        root_hi = int(f["price_max"]) if f.get("price_max") is not None else 500_000_000
         limit = self.site.get("max_pages", 40)
 
         sig_params = list(inspect.signature(self._load).parameters.values())
@@ -134,11 +171,13 @@ class Yandex(Scraper):
             len(sig_params) >= 3
             or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig_params)
         )
+        accepts_cat = "category" in inspect.signature(self._load).parameters
 
         def call_load(idx, lo, hi):
+            kw = {"category": category} if accepts_cat and category != "flat" else {}
             if (not split_active and (lo, hi) == (root_lo, root_hi)) or not accepts_bounds:
-                return self._load(idx)
-            return self._load(idx, lo, hi)
+                return self._load(idx, **kw)
+            return self._load(idx, lo, hi, **kw)
 
         if "ranges" in ck:
             queue = [[int(r[0]), int(r[1]), int(r[2])] for r in ck["ranges"]]
@@ -206,8 +245,8 @@ class Yandex(Scraper):
                             if oid in ids:
                                 continue
                             ids.add(oid)
-                            if o.get("offerType") == "SELL" and o.get("offerCategory") in (None, "APARTMENT"):
-                                yield self._normalize(o)
+                            if o.get("offerType") == "SELL" and (category != "flat" or o.get("offerCategory") in (None, "APARTMENT")):
+                                yield self._normalize(o, default_pt=category)
                         mid = (lo + hi) // 2
                         was_split = split_active
                         split_active = True
@@ -336,13 +375,34 @@ class Yandex(Scraper):
             return "active", "на Яндексе объявление активно, но не попало в поиск (цена или параметры вне фильтра)", price
         return "removed", "на Яндексе объявление снято с публикации", price
 
-    def _normalize(self, o):
+    def _normalize(self, o, default_pt="flat"):
         loc = o.get("location") or {}
         pt = loc.get("point") or {}
         b = o.get("building") or {}
         ap = o.get("apartment") or {}
+        lot = o.get("lot") or {}
         price = to_int((o.get("price") or {}).get("value"))
         area = to_float((o.get("area") or {}).get("value"))
+        plot_area = None
+        la = lot.get("lotArea") if isinstance(lot, dict) else None
+        if isinstance(la, dict) and la.get("value") is not None:
+            pv = to_float(la.get("value"))
+            if pv is not None:
+                unit = str(la.get("unit") or "").upper()
+                plot_area = round(pv * 100.0, 2) if unit == "HECTARE" else (round(pv / 100.0, 2) if unit == "SQUARE_METER" else pv)
+        off_cat = str(o.get("offerCategory") or "").upper()
+        htype = str((o.get("house") or {}).get("houseType") or "").upper()
+        if off_cat == "LOT" or default_pt == "land":
+            prop_type = "land"
+        elif off_cat == "HOUSE" or default_pt == "house":
+            if htype == "TOWNHOUSE":
+                prop_type = "townhouse"
+            elif htype in ("PARTHOUSE", "DACHA"):
+                prop_type = "dacha"
+            else:
+                prop_type = "house"
+        else:
+            prop_type = "flat"
         rt = o.get("roomsTotal")
         rooms = 0 if str(rt).upper() == "STUDIO" or o.get("studio") else to_int(rt)
         raw_reno = ap.get("renovation") or o.get("decoration")
@@ -352,16 +412,33 @@ class Yandex(Scraper):
         settlement = str(loc.get("settlementRgid") or "")
         images = o.get("mainImages") or o.get("fullImages") or []
         author = o.get("author") or {}
+        city_rgid = str(self.site.get("city_rgid") or "").strip()
+        if not city_rgid and self.site.get("region_path") == "yalta":
+            city_rgid = YALTA_CITY_RGID
+        if prop_type == "land":
+            title = f"Участок {plot_area} сот." if plot_area else "Земельный участок"
+        elif prop_type != "flat":
+            lbl_pt = {"house": "Дом", "townhouse": "Таунхаус", "dacha": "Дача"}.get(prop_type, "Дом")
+            parts_t = [lbl_pt]
+            if area:
+                parts_t.append(f"{area} м²")
+            if plot_area:
+                parts_t.append(f"уч. {plot_area} сот.")
+            title = ", ".join(parts_t)
+        else:
+            title = (f"{'Студия' if rooms == 0 else f'{rooms}-к. квартира'}, {area} м², "
+                     f"{floors_offered[0] if floors_offered else '?'}/{o.get('floorsTotal') or '?'} эт.")
         return {
             "source": self.name,
             "source_id": str(o["offerId"]),
             "url": o.get("shareUrl") or f"https://realty.yandex.ru/offer/{o['offerId']}",
-            "title": f"{'Студия' if rooms == 0 else f'{rooms}-к. квартира'}, {area} м², "
-                     f"{floors_offered[0] if floors_offered else '?'}/{o.get('floorsTotal') or '?'} эт.",
+            "title": title,
             "price": price,
             "price_m2": round(price / area) if price and area else None,
             "rooms": rooms,
             "area": area,
+            "plot_area": plot_area,
+            "property_type": prop_type,
             "living_area": to_float((o.get("livingSpace") or {}).get("value")),
             "kitchen_area": to_float((o.get("kitchenSpace") or {}).get("value")),
             "floor": floors_offered[0] if floors_offered else None,
@@ -369,7 +446,7 @@ class Yandex(Scraper):
             "address": loc.get("geocoderAddress") or loc.get("address"),
             "lat": pt.get("latitude"),
             "lon": pt.get("longitude"),
-            "settlement_outside": bool(settlement) and settlement != YALTA_CITY_RGID,
+            "settlement_outside": bool(settlement) and bool(city_rgid) and settlement != city_rgid,
             "renovation": reno,
             "renovation_raw": raw_reno,
             "building_type": b.get("buildingType"),

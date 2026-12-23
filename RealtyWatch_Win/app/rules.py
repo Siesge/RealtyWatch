@@ -64,21 +64,56 @@ def renovation_from_text(text):
     return None
 
 
-def evaluate(item, f):
+PROPERTY_TYPE_LABELS = {
+    "flat": "квартира",
+    "house": "дом",
+    "townhouse": "таунхаус",
+    "dacha": "дача",
+    "land": "участок",
+}
+
+
+def evaluate(item, f, region=None):
     """Возвращает список причин отсева (пустой — объявление проходит)."""
     reasons = []
-    if item.get("rooms") is not None and f.get("rooms") and item["rooms"] not in f["rooms"]:
+    pt = (item.get("property_type") or "flat").lower()
+    allowed_pts = f.get("property_types")
+    if allowed_pts and pt not in allowed_pts:
+        reasons.append(f"тип: {PROPERTY_TYPE_LABELS.get(pt, pt)}")
+
+    if pt == "flat" and item.get("rooms") is not None and f.get("rooms") and item["rooms"] not in f["rooms"]:
         reasons.append(f"комнат: {item['rooms']}")
-    if item.get("area") is not None and f.get("area_min") and item["area"] < f["area_min"]:
-        reasons.append(f"площадь {item['area']} м²")
+
+    area = item.get("area")
+    area_min, area_max = f.get("area_min"), f.get("area_max")
+    if pt != "land" and area is not None:
+        if area_min is not None and area_min > 0 and area < area_min:
+            reasons.append(f"площадь {area} м²")
+        if area_max is not None and area_max > 0 and area > area_max:
+            reasons.append(f"площадь {area} м²")
+
+    plot_area = item.get("plot_area")
+    pmin, pmax = f.get("plot_area_min"), f.get("plot_area_max")
+    if pt in ("house", "townhouse", "dacha", "land") and plot_area is not None:
+        if pmin is not None and pmin > 0 and plot_area < pmin:
+            reasons.append(f"участок {plot_area} сот.")
+        if pmax is not None and pmax > 0 and plot_area > pmax:
+            reasons.append(f"участок {plot_area} сот.")
+
     p = item.get("price")
-    if p is not None and (p < f.get("price_min", 0) or p > f.get("price_max", 10**12)):
-        reasons.append(f"цена {p:,}".replace(",", " "))
-    if geo.outside_district(item):
-        reasons.append("вне Ялтинского округа")
+    pr_min, pr_max = f.get("price_min"), f.get("price_max")
+    if p is not None:
+        if (pr_min is not None and p < pr_min) or (pr_max is not None and p > pr_max):
+            reasons.append(f"цена {p:,}".replace(",", " "))
+    if geo.outside_district(item, region=region):
+        if region is None or (region.get("preset_id") or "yalta") == "yalta":
+            reasons.append("вне Ялтинского округа")
+        else:
+            gen = region.get("genitive_name") or region.get("display_name") or "выбранного региона"
+            reasons.append(f"вне {gen}")
     if item.get("is_share"):
         reasons.append("доля")
-    if item.get("is_apartments_studio"):
+    if pt == "flat" and item.get("is_apartments_studio"):
         reasons.append("студия/апартаменты-студия")
 
     text = norm(" ".join(filter(None, [item.get("title"), item.get("description")])))
@@ -97,11 +132,12 @@ def evaluate(item, f):
     if f.get("exclude_auction") and auc:
         reasons.append("аукцион/торги")
 
-    mode = f.get("renovation", "exclude_none")
-    reno = item.get("renovation")
-    if mode != "off":
-        if reno == "none":
-            reasons.append("без ремонта")
-        elif mode == "strict" and not reno:
-            reasons.append("ремонт не указан")
+    if pt != "land":
+        mode = f.get("renovation", "exclude_none")
+        reno = item.get("renovation")
+        if mode != "off":
+            if reno == "none":
+                reasons.append("без ремонта")
+            elif mode == "strict" and not reno:
+                reasons.append("ремонт не указан")
     return reasons

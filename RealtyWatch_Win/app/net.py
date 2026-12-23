@@ -9,7 +9,22 @@ from urllib.parse import urlsplit
 from curl_cffi import requests as cffi
 
 from . import alerts, human
+import threading
+
 from .paths import PROFILES
+
+# Готовность к параллельному сбору по разным сессиям (Вариант 2): один замок на профиль сайта
+_PROFILE_LOCKS = {}
+_PROFILE_LOCKS_GUARD = threading.Lock()
+
+
+def profile_lock(site):
+    with _PROFILE_LOCKS_GUARD:
+        lk = _PROFILE_LOCKS.get(site)
+        if lk is None:
+            lk = threading.Lock()
+            _PROFILE_LOCKS[site] = lk
+        return lk
 
 
 class Blocked(Exception):

@@ -109,6 +109,7 @@ class ExchangeTestBase(Case):
         prev = (
             db.DB_FILE,
             settings.SETTINGS_FILE,
+            settings.DEVICE_FILE,
             images.IMAGES,
             transfer.IMAGES,
             transfer.BACKUPS,
@@ -118,6 +119,7 @@ class ExchangeTestBase(Case):
         db.DB_FILE = d / "realty.db"
         db.reset()
         settings.SETTINGS_FILE = d / "settings.json"
+        settings.DEVICE_FILE = d / "device.json"
         images.IMAGES = transfer.IMAGES = d / "images"
         transfer.BACKUPS, transfer.DB_DIR = d / "backups", d
         exchange.IMPORT_IMAGES = None
@@ -145,6 +147,7 @@ class ExchangeTestBase(Case):
             (
                 db.DB_FILE,
                 settings.SETTINGS_FILE,
+                settings.DEVICE_FILE,
                 images.IMAGES,
                 transfer.IMAGES,
                 transfer.BACKUPS,

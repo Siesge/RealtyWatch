@@ -35,9 +35,24 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
-from . import db, dedupe, exchange, history, images, paths, runlog, runner, settings, transfer
+from . import db, dedupe, exchange, history, images, paths, runlog, runner, sessions, settings, transfer
 
 log = logging.getLogger(__name__)
+
+DEVICE_PEERS_FILE = paths.DATA / "device_peers.json"
+SESSION_INBOX_DIR = paths.DATA / "lan_session_inbox"
+_SESSION_SHARE_FORMAT = "realtywatch-session-share"
+_SESSION_SHARE_VERSION = 1
+
+
+def _detail_msg(data, fallback: str = "") -> str:
+    if isinstance(data, dict):
+        d = data.get("detail")
+        if isinstance(d, dict):
+            return str(d.get("message") or d.get("code") or fallback)
+        if d:
+            return str(d)
+    return fallback
 
 _DISCOVERY_MAGIC = "RW_DISCOVER_V1"
 _PROBE_MAGIC = "RW_PROBE_V1"
@@ -277,7 +292,7 @@ def current_lan_app_version() -> str:
 
         return updater.current_app_version()
     except Exception:
-        return "1.8.4"
+        return "1.9"
 
 
 def _raw_win32_adapters() -> list[dict]:
@@ -1437,6 +1452,7 @@ class LanService:
         self._inbox: dict[str, dict] = {}
         self._inbox_manifest_key: str | None = None
         self._db_sessions: dict[str, dict] = {}
+        self._share_sessions: dict[str, dict] = {}
         self._outbox_thread = None
         self._outbox_evt = threading.Event()
         self._hb_evt = threading.Event()
@@ -1517,6 +1533,7 @@ class LanService:
             self._inbox = {}
             self._inbox_manifest_key = None
             self._db_sessions = {}
+            self._share_sessions = {}
             self._discovered = {}
             self._peer_runtime = {}
             self._pin_state = None
@@ -1898,7 +1915,153 @@ class LanService:
             "lan",
             f"обнаружен одинаковый ID устройства с {who} — автоматически назначен новый уникальный ID",
         )
+        self._heal_collided_device_id_mirror()
         return new_ident
+
+    def _heal_collided_device_id_mirror(self):
+        try:
+            con = db.connect()
+            try:
+                self._export_peers_mirror(con)
+            finally:
+                con.close()
+        except Exception:
+            pass
+
+    def _export_peers_mirror(self, con):
+        """Зеркалирует таблицу sync_peers в data/device_peers.json (единое сопряжение на весь компьютер)."""
+        try:
+            rows = [dict(r) for r in con.execute(
+                "SELECT device_id, name, ip, port, token_hash, peer_token, paired_at, last_seen, last_db_ts, live_cfg_json "
+                "FROM sync_peers"
+            )]
+            DEVICE_PEERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = DEVICE_PEERS_FILE.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(DEVICE_PEERS_FILE)
+        except Exception as e:
+            _lan_log(f"Не удалось обновить зеркало пиров: {e}", logging.WARNING)
+
+    def _sync_peers_from_mirror(self, con):
+        """Подгружает сопряжённые устройства из data/device_peers.json в sync_peers текущей сессии."""
+        if not DEVICE_PEERS_FILE.exists():
+            return 0
+        try:
+            rows = json.loads(DEVICE_PEERS_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(rows, list):
+            return 0
+        added = 0
+        for r in rows:
+            if not isinstance(r, dict) or not r.get("device_id") or not r.get("token_hash"):
+                continue
+            cur = con.execute(
+                """INSERT INTO sync_peers(device_id, name, ip, port, token_hash, peer_token, paired_at, last_seen, last_db_ts, live_cfg_json)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(device_id) DO UPDATE SET
+                     name=COALESCE(NULLIF(excluded.name, ''), sync_peers.name),
+                     ip=excluded.ip, port=excluded.port,
+                     token_hash=excluded.token_hash, peer_token=excluded.peer_token,
+                     last_seen=MAX(COALESCE(sync_peers.last_seen, ''), COALESCE(excluded.last_seen, '')),
+                     live_cfg_json=COALESCE(excluded.live_cfg_json, sync_peers.live_cfg_json)""",
+                (
+                    str(r["device_id"]),
+                    str(r.get("name") or r["device_id"]),
+                    str(r.get("ip") or ""),
+                    int(r.get("port") or 8766),
+                    str(r["token_hash"]),
+                    str(r.get("peer_token") or ""),
+                    str(r.get("paired_at") or _now_ts()),
+                    str(r.get("last_seen") or ""),
+                    r.get("last_db_ts"),
+                    r.get("live_cfg_json"),
+                ),
+            )
+            added += cur.rowcount or 0
+        con.commit()
+        return added
+
+    def on_session_switched(self, ctx=None):
+        """Обновляет кэш LAN и переносит сопряжённые устройства в БД новой активной сессии."""
+        with self._lock:
+            self._inbox = {}
+            self._inbox_manifest_key = None
+            self._history_db_key = None
+            self._history_unread = 0
+            self._history_rev += 1
+            self._newer_db_peer = None
+            self._db_sessions = {}
+            self._peer_runtime = {}
+        try:
+            con = db.connect()
+            try:
+                self._sync_peers_from_mirror(con)
+                ident = self._identity(con)
+                con.execute("INSERT OR REPLACE INTO meta VALUES('device_id', ?)", (ident["device_id"],))
+                con.commit()
+            finally:
+                con.close()
+        except Exception as e:
+            _lan_log(f"Ошибка обновления LAN при переключении сессии: {e}", logging.WARNING)
+
+    def _session_inbox_manifest_path(self) -> Path:
+        return SESSION_INBOX_DIR / "manifest.json"
+
+    def _load_session_inbox(self) -> dict[str, dict]:
+        mp = self._session_inbox_manifest_path()
+        if not mp.exists():
+            return {}
+        try:
+            raw = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        out = {}
+        if isinstance(raw, list):
+            for it in raw:
+                if isinstance(it, dict) and it.get("req_id"):
+                    out[str(it["req_id"])] = it
+        return out
+
+    def _save_session_inbox(self, items_map: dict[str, dict]):
+        SESSION_INBOX_DIR.mkdir(parents=True, exist_ok=True)
+        mp = self._session_inbox_manifest_path()
+        items = sorted(items_map.values(), key=lambda x: x.get("received_at") or "", reverse=True)
+        tmp = mp.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(mp)
+
+    def _check_session_match(self, request: Request):
+        """Проверяет совпадение X-RW-Session-Id с активной сессией (совместимость 1.8.x для yalta-default)."""
+        lan_cfg = (settings.load().get("lan") or {})
+        if lan_cfg.get("allow_cross_session"):
+            return
+        req_sid = (request.headers.get("X-RW-Session-Id") or "").strip()
+        active_sid = str(settings.load().get("session_id") or "yalta-default").strip() or "yalta-default"
+        if not req_sid and active_sid == "yalta-default":
+            return
+        if req_sid == active_sid:
+            return
+        existing = sessions.manager.get_session(req_sid) if req_sid else None
+        if existing is not None:
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "SESSION_INACTIVE",
+                    "message": f"На устройстве открыта другая сессия (переключитесь на «{existing.name}»)",
+                    "requested_session_id": req_sid,
+                    "active_session_id": active_sid,
+                },
+            )
+        raise HTTPException(
+            409,
+            detail={
+                "code": "SESSION_MISSING",
+                "message": "На устройстве нет этой сессии — сначала поделитесь сессией",
+                "requested_session_id": req_sid,
+                "active_session_id": active_sid,
+            },
+        )
 
     def _lan_cfg(self):
         cfg = settings.load()
@@ -3115,6 +3278,10 @@ class LanService:
                         "marks_counts": data.get("marks_counts") if isinstance(data.get("marks_counts"), dict) else None,
                         "busy": bool(data.get("busy")),
                         "platform": data.get("platform") or "",
+                        "session_id": str(data.get("session_id") or ""),
+                        "session_name": str(data.get("session_name") or ""),
+                        "region_name": str(data.get("region_name") or ""),
+                        "sessions": list(data.get("sessions") or []),
                         "error": None,
                     }
                 return dev_id, {
@@ -3468,6 +3635,7 @@ class LanService:
                 (peer_id, peer_name, clean_ip, peer_port, _hash_token(token_for_peer), peer_token, now_s, now_s),
             )
             con.commit()
+            self._export_peers_mirror(con)
         finally:
             con.close()
 
@@ -3499,6 +3667,7 @@ class LanService:
                 raise LanNotFoundError("устройство не найдено")
             con.execute("DELETE FROM sync_outbox WHERE peer_id=?", (device_id,))
             con.commit()
+            self._export_peers_mirror(con)
             self._cleanup_orphan_outbox_files(con)
             q_cnt = con.execute(
                 "SELECT COUNT(*) FROM sync_outbox WHERE payload_path IS NOT NULL AND payload_path != ''"
@@ -3527,6 +3696,7 @@ class LanService:
                 (json.dumps(cur, ensure_ascii=False), device_id),
             )
             con.commit()
+            self._export_peers_mirror(con)
         finally:
             con.close()
         return {"ok": True, "device_id": device_id, "live_cfg": cur}
@@ -3542,11 +3712,14 @@ class LanService:
             )]
         finally:
             con.close()
+        active_sid = str(settings.load().get("session_id") or "yalta-default")
         with self._lock:
             rt_map = {k: dict(v) for k, v in self._peer_runtime.items()}
         out = []
         for r in rows:
             rt = rt_map.get(r["device_id"]) or {}
+            p_sid = str(rt.get("session_id") or "")
+            s_matches = (not p_sid and active_sid == "yalta-default") or (p_sid == active_sid)
             out.append({
                 "device_id": r["device_id"],
                 "name": rt.get("device_name") or r["name"] or r["device_id"],
@@ -3558,6 +3731,11 @@ class LanService:
                 "online": bool(rt.get("online", False)),
                 "rtt_ms": rt.get("rtt_ms"),
                 "busy": bool(rt.get("busy", False)),
+                "session_id": p_sid,
+                "session_name": str(rt.get("session_name") or ""),
+                "region_name": str(rt.get("region_name") or ""),
+                "sessions": list(rt.get("sessions") or []),
+                "session_matches": s_matches,
                 "listings_count": rt.get("listings_count"),
                 "likes_count": rt.get("likes_count"),
                 "marks_counts": rt.get("marks_counts"),
@@ -3588,7 +3766,7 @@ class LanService:
         hunread = self._ensure_history_unread()
         with self._lock:
             self._ensure_inbox_loaded()
-            inbox_cnt = len(self._inbox)
+            inbox_cnt = len(self._inbox) + len(self._load_session_inbox())
             online = sum(1 for v in self._peer_runtime.values() if v.get("online"))
             total_known = len(self._peer_runtime)
             evs = [ev for ev in self._live_events if ev["seq"] > lan_after]
@@ -4301,7 +4479,8 @@ class LanService:
         busy = runner.manager.any_running()
         with self._lock:
             self._ensure_inbox_loaded()
-            items = sorted(self._inbox.values(), key=lambda x: x.get("received_at") or "", reverse=True)
+            items = list(self._inbox.values()) + list(self._load_session_inbox().values())
+            items.sort(key=lambda x: x.get("received_at") or "", reverse=True)
         out = []
         for it in items:
             row = dict(it)
@@ -4314,6 +4493,9 @@ class LanService:
             elif row.get("kind") == "marks":
                 row["local_marks"] = local_m
                 row["busy"] = busy
+            elif row.get("kind") == "session_share":
+                row["exists_locally"] = sessions.manager.get_session(row.get("session_id") or "") is not None
+                row["busy"] = busy
             out.append(row)
         return out
 
@@ -4321,9 +4503,14 @@ class LanService:
         with self._lock:
             self._ensure_inbox_loaded()
             it = self._inbox.pop(req_id, None)
-            if it is None:
-                raise LanNotFoundError("входящий запрос не найден")
-            self._save_inbox_manifest()
+            if it is not None:
+                self._save_inbox_manifest()
+            else:
+                s_map = self._load_session_inbox()
+                it = s_map.pop(req_id, None)
+                if it is None:
+                    raise LanNotFoundError("входящий запрос не найден")
+                self._save_session_inbox(s_map)
         self._cleanup_inbox_files(it)
         try:
             con = db.connect()
@@ -4429,11 +4616,16 @@ class LanService:
 
     def accept_inbox(self, req_id: str, opts: dict | None = None):
         opts = opts or {}
+        from_session_inbox = False
         with self._lock:
             self._ensure_inbox_loaded()
             it = self._inbox.get(req_id)
             if it is None:
-                raise LanNotFoundError("входящий запрос не найден")
+                s_map = self._load_session_inbox()
+                it = s_map.get(req_id)
+                if it is None:
+                    raise LanNotFoundError("входящий запрос не найден")
+                from_session_inbox = True
             it = dict(it)
 
         kind = it.get("kind")
@@ -4523,16 +4715,157 @@ class LanService:
                 detail=f"Объявлений: {res.get('listings', 0)}, объектов: {res.get('objects', 0)}, новых фото: {res.get('images_copied', 0)}",
                 mark_seen=True,
             )
+        elif kind == "session_share":
+            res = self._accept_session_share(it, opts)
+            self._record_history(
+                kind="session_share_applied",
+                peer_id=origin["device_id"],
+                peer_name=origin["device_name"],
+                req_id=req_id,
+                title=f"Принята сессия «{res.get('session_name', '')}»",
+                detail=f"Объявлений: {res.get('listings', 0)}, фото: {res.get('images_copied', 0)}",
+                mark_seen=True,
+            )
         else:
             raise ValueError(f"неподдерживаемый тип входящего запроса: {kind}")
 
         with self._lock:
-            self._ensure_inbox_loaded()
-            self._inbox.pop(req_id, None)
-            self._save_inbox_manifest()
+            if from_session_inbox:
+                s_map = self._load_session_inbox()
+                s_map.pop(req_id, None)
+                self._save_session_inbox(s_map)
+            else:
+                self._ensure_inbox_loaded()
+                self._inbox.pop(req_id, None)
+                self._save_inbox_manifest()
         self._cleanup_inbox_files(it)
         runner.manager.log("lan", f"принято от «{origin['device_name']}» ({kind})")
         return res
+
+    def _accept_session_share(self, it: dict, opts: dict) -> dict:
+        sess_dir = Path(it["sess_dir"])
+        pkg_settings_path = sess_dir / "settings.json"
+        if not pkg_settings_path.exists():
+            raise ValueError("В пакете сессии отсутствует settings.json")
+        pkg_settings = json.loads(pkg_settings_path.read_text(encoding="utf-8"))
+        included = dict(it.get("included") or {})
+        pkg_sid = str(pkg_settings.get("session_id") or it.get("session_id") or "").strip()
+        if not pkg_sid:
+            raise ValueError("В пакете сессии отсутствует session_id")
+        pkg_name = str(opts.get("name") or pkg_settings.get("session_name") or it.get("session_name") or "Новая сессия").strip()
+
+        inc_db = bool(included.get("db")) and bool(opts.get("include_db", True))
+        inc_images = bool(included.get("images")) and bool(opts.get("include_images", True)) and inc_db
+        inc_likes = bool(included.get("likes")) and bool(opts.get("include_likes", True))
+        inc_dislikes = bool(included.get("dislikes")) and bool(opts.get("include_dislikes", True))
+        inc_notes = bool(included.get("notes")) and bool(opts.get("include_notes", True))
+        inc_merges = bool(included.get("merges")) and bool(opts.get("include_merges", True))
+
+        existing = sessions.manager.get_session(pkg_sid)
+        if existing is None:
+            ctx = sessions.manager.create_session(
+                pkg_name,
+                region=pkg_settings.get("region"),
+                filters=pkg_settings.get("filters"),
+                sites=pkg_settings.get("sites"),
+                session_id=pkg_sid,
+                switch=False,
+            )
+        else:
+            if not opts.get("overwrite_existing", False):
+                raise ValueError(f"Сессия «{existing.name}» уже существует на этом устройстве")
+            ctx = existing
+            s_only = {k: pkg_settings[k] for k in settings.SESSION_KEYS if k in pkg_settings}
+            s_only["session_id"] = ctx.id
+            s_only["session_name"] = pkg_name
+            (sessions.manager.session_dir(ctx) / "settings.json").write_text(
+                json.dumps(s_only, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+
+        target_dir = sessions.manager.session_dir(ctx)
+        target_db = target_dir / "realty.db"
+        target_imgs = target_dir / "images"
+        target_imgs.mkdir(parents=True, exist_ok=True)
+        listings_cnt = 0
+        images_copied = 0
+
+        if inc_db:
+            src_db = sess_dir / "realty.db"
+            if not src_db.exists():
+                raise ValueError("В пакете сессии отсутствует realty.db")
+            _validate_sqlite_snapshot(src_db)
+            tmp_db = target_dir / "realty.db.incoming"
+            shutil.copy2(src_db, tmp_db)
+            con_t = sqlite3.connect(str(tmp_db), timeout=30)
+            try:
+                con_t.execute("PRAGMA journal_mode=WAL")
+                db.migrate(con_t)
+                for tbl in ("sync_peers", "sync_outbox", "sync_history"):
+                    try:
+                        con_t.execute(f"DELETE FROM {tbl}")
+                    except sqlite3.Error:
+                        pass
+                con_t.execute("DELETE FROM meta WHERE key='device_id'")
+                if not inc_likes:
+                    con_t.execute("DELETE FROM likes")
+                if not inc_dislikes:
+                    con_t.execute("DELETE FROM dislikes")
+                if not inc_notes:
+                    con_t.execute("DELETE FROM notes")
+                if not inc_merges:
+                    con_t.execute("DELETE FROM manual_merges")
+                listings_cnt = int(con_t.execute("SELECT COUNT(*) FROM listings").fetchone()[0] or 0)
+                con_t.commit()
+            finally:
+                con_t.close()
+            for suf in ("-wal", "-shm"):
+                p_wal = Path(str(target_db) + suf)
+                if p_wal.exists():
+                    try:
+                        p_wal.unlink()
+                    except OSError:
+                        pass
+            tmp_db.replace(target_db)
+
+        local_dev_id = settings.load().get("lan", {}).get("device_id") or ""
+        con_l = db.connect(db_file=target_db)
+        try:
+            self._sync_peers_from_mirror(con_l)
+            if local_dev_id:
+                con_l.execute("INSERT OR REPLACE INTO meta VALUES('device_id', ?)", (local_dev_id,))
+            con_l.commit()
+        finally:
+            con_l.close()
+
+        if inc_images:
+            src_imgs = sess_dir / "images"
+            if src_imgs.exists():
+                for fp in src_imgs.rglob("*"):
+                    if fp.is_file():
+                        rel = fp.relative_to(src_imgs)
+                        dst = target_imgs / rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(fp, dst)
+                        images_copied += 1
+
+        switched = False
+        if opts.get("switch", True) and not runner.manager.any_running():
+            sessions.manager.switch_session(ctx.id)
+            switched = True
+
+        return {
+            "ok": True,
+            "kind": "session_share",
+            "session_id": ctx.id,
+            "session_name": ctx.name,
+            "listings": listings_cnt,
+            "images_copied": images_copied,
+            "switched": switched,
+            "included": {
+                "db": inc_db, "images": inc_images, "likes": inc_likes,
+                "dislikes": inc_dislikes, "notes": inc_notes, "merges": inc_merges,
+            },
+        }
 
     def _bundle_live_keys(self, zip_path: Path, origin: dict, con) -> list[tuple[str, str]]:
         """Ключи актуальных (не-stale) объявлений из архива .rwcards.zip."""
@@ -4806,10 +5139,155 @@ class LanService:
         return dict(r)
 
     def _auth_headers(self, ident: dict, peer: dict) -> dict:
+        active_sid = str(settings.load().get("session_id") or "yalta-default")
         return {
             "X-RW-Device": ident["device_id"],
             "X-RW-Port": str(self._lan_cfg()["port"]),
+            "X-RW-Session-Id": active_sid,
             "Authorization": f"Bearer {peer['peer_token'] or ''}",
+        }
+
+    def share_session(self, peer_id: str, options: dict | None = None) -> dict:
+        """Отправляет активную сессию (регион/границы/фильтры/сайты + выборочно БД, фото и отметки) пиру."""
+        opts = options or {}
+        inc_db = bool(opts.get("include_db", True))
+        inc_images = bool(opts.get("include_images", True)) and inc_db
+        inc_likes = bool(opts.get("include_likes", True))
+        inc_dislikes = bool(opts.get("include_dislikes", True))
+        inc_notes = bool(opts.get("include_notes", True))
+        inc_merges = bool(opts.get("include_merges", True))
+
+        cfg = settings.load()
+        sid = str(cfg.get("session_id") or "yalta-default")
+        sname = str(cfg.get("session_name") or (cfg.get("region") or {}).get("display_name") or "Сессия")
+        reg_summary = str((cfg.get("region") or {}).get("display_name") or sname)
+        s_only = {k: cfg[k] for k in settings.SESSION_KEYS if k in cfg}
+        s_only["session_id"] = sid
+        s_only["session_name"] = sname
+
+        con = db.connect()
+        try:
+            ident = self._identity(con)
+            peer = self._get_peer(con, peer_id)
+        finally:
+            con.close()
+
+        counts = {"listings": 0, "images": 0, "likes": 0, "dislikes": 0, "notes": 0, "merges": 0}
+        img_manifest = []
+
+        with tempfile.TemporaryDirectory(prefix="rw_share_sess_") as td:
+            td_p = Path(td)
+            zpath = td_p / "session_share.zip"
+            snap_db = td_p / "realty.db"
+
+            if inc_db:
+                src_con = db.connect()
+                dst_con = sqlite3.connect(str(snap_db))
+                try:
+                    src_con.backup(dst_con)
+                finally:
+                    dst_con.close()
+                    src_con.close()
+                clean_con = sqlite3.connect(str(snap_db))
+                try:
+                    for tbl in ("sync_peers", "sync_outbox", "sync_history"):
+                        try:
+                            clean_con.execute(f"DELETE FROM {tbl}")
+                        except sqlite3.Error:
+                            pass
+                    clean_con.execute("DELETE FROM meta WHERE key='device_id'")
+                    if not inc_likes:
+                        clean_con.execute("DELETE FROM likes")
+                    if not inc_dislikes:
+                        clean_con.execute("DELETE FROM dislikes")
+                    if not inc_notes:
+                        clean_con.execute("DELETE FROM notes")
+                    if not inc_merges:
+                        clean_con.execute("DELETE FROM manual_merges")
+                    for tbl, k in (("listings", "listings"), ("likes", "likes"), ("dislikes", "dislikes"), ("notes", "notes"), ("manual_merges", "merges")):
+                        try:
+                            counts[k] = int(clean_con.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] or 0)
+                        except sqlite3.Error:
+                            pass
+                    clean_con.commit()
+                finally:
+                    clean_con.close()
+
+            if inc_images and images.IMAGES.exists():
+                for fp in images.IMAGES.rglob("*"):
+                    if fp.is_file() and fp.stat().st_size > 0:
+                        rel = fp.relative_to(images.IMAGES).as_posix()
+                        if _safe_img_rel(rel):
+                            img_manifest.append(rel)
+                counts["images"] = len(img_manifest)
+
+            manifest = {
+                "format": _SESSION_SHARE_FORMAT,
+                "version": _SESSION_SHARE_VERSION,
+                "session_id": sid,
+                "session_name": sname,
+                "region_summary": reg_summary,
+                "from_device_id": ident["device_id"],
+                "from_device_name": ident["device_name"],
+                "included": {
+                    "db": inc_db, "images": inc_images, "likes": inc_likes,
+                    "dislikes": inc_dislikes, "notes": inc_notes, "merges": inc_merges,
+                },
+                "counts": counts,
+                "images_manifest": img_manifest,
+            }
+
+            with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+                zf.writestr("settings.json", json.dumps(s_only, ensure_ascii=False, indent=2))
+                if inc_db and snap_db.exists():
+                    zf.write(snap_db, "realty.db")
+
+            raw = zpath.read_bytes()
+
+        hdrs = self._auth_headers(ident, peer)
+        hdrs["Content-Type"] = "application/zip"
+        st, init_resp = _http_call(
+            peer["ip"], peer["port"], "POST", "/sync/push/session/init",
+            body=raw, headers=hdrs, timeout=120.0,
+        )
+        if st != 200 or not init_resp.get("ok"):
+            raise ValueError(_detail_msg(init_resp, f"ошибка отправки сессии (HTTP {st})"))
+
+        req_id = init_resp["req_id"]
+        sent_images = 0
+        if inc_images and init_resp.get("expect_images"):
+            chunk_list = list(img_manifest)
+            with tempfile.TemporaryDirectory(prefix="rw_share_imgs_") as td:
+                delta_zip = Path(td) / "imgs.zip"
+                with zipfile.ZipFile(delta_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+                    for rel in chunk_list:
+                        fp = images.IMAGES / rel
+                        if fp.is_file():
+                            zf.write(fp, f"images/{rel}")
+                            sent_images += 1
+                delta_bytes = delta_zip.read_bytes()
+            hdrs2 = self._auth_headers(ident, peer)
+            hdrs2["Content-Type"] = "application/zip"
+            st2, img_resp = _http_call(
+                peer["ip"], peer["port"], "POST", f"/sync/push/session/images/{req_id}",
+                body=delta_bytes, headers=hdrs2, timeout=300.0,
+            )
+            if st2 != 200 or not img_resp.get("ok"):
+                raise ValueError(_detail_msg(img_resp, f"ошибка отправки фото сессии (HTTP {st2})"))
+
+        runner.manager.log(
+            "lan",
+            f"отправлена сессия «{sname}» на «{peer['name']}» (объявл.: {counts['listings']}, фото: {sent_images})",
+        )
+        return {
+            "ok": True,
+            "req_id": req_id,
+            "session_id": sid,
+            "session_name": sname,
+            "peer": {"device_id": peer["device_id"], "name": peer["name"]},
+            "counts": counts,
+            "sent_images": sent_images,
         }
 
     def send_cards(self, peer_ids: list[str], object_ids=None, liked_only: bool = False):
@@ -5500,10 +5978,10 @@ class LanService:
             raise ValueError(str(e))
         if st != 200:
             try:
-                detail = json.loads(raw.decode("utf-8", errors="replace")).get("detail")
+                err_data = json.loads(raw.decode("utf-8", errors="replace"))
             except Exception:
-                detail = None
-            raise ValueError(detail or f"не удалось получить данные с «{peer['name']}» (HTTP {st})")
+                err_data = {}
+            raise ValueError(_detail_msg(err_data, f"не удалось получить данные с «{peer['name']}» (HTTP {st})"))
 
         payload = _unpack_marks_zip(raw)
         payload["from_device_id"] = peer["device_id"]
@@ -5930,6 +6408,9 @@ class LanService:
             finally:
                 con.close()
             cfg = svc._lan_cfg()
+            cur_cfg = settings.load()
+            cur_reg = cur_cfg.get("region") or {}
+            sess_info = sessions.manager.list_sessions()
             return {
                 "ok": True,
                 "device_id": ident["device_id"],
@@ -5937,6 +6418,13 @@ class LanService:
                 "port": svc._running_port or cfg["port"],
                 "platform": "windows",
                 "app_version": current_lan_app_version(),
+                "session_id": str(cur_cfg.get("session_id") or "yalta-default"),
+                "session_name": str(cur_cfg.get("session_name") or cur_reg.get("display_name") or "Ялта"),
+                "region_name": str(cur_reg.get("display_name") or "Ялта"),
+                "sessions": [
+                    {"id": s["id"], "name": s["name"], "region_name": s.get("region_name") or s.get("region_summary") or ""}
+                    for s in (sess_info.get("sessions") or [])
+                ],
                 "freshness": freshness,
                 "latest_db_ts": _max_freshness_ts(freshness),
                 "listings_count": listings_cnt,
@@ -6010,6 +6498,7 @@ class LanService:
                     (peer_id, peer_name[:80], client_ip, peer_port, _hash_token(token_from_me), peer_token, now_s, now_s),
                 )
                 con.commit()
+                svc._export_peers_mirror(con)
             finally:
                 con.close()
 
@@ -6034,12 +6523,146 @@ class LanService:
                 "token": token_from_me,
             }
 
+        @app.post("/sync/push/session/init")
+        async def push_session_init(request: Request):
+            try:
+                peer = svc._authenticate_request(request)
+            except LanAuthError as e:
+                raise HTTPException(401, str(e))
+            raw = await _read_checked_body(request, MAX_DB_BYTES, empty_msg="Пустой пакет сессии")
+            req_id = f"sess_{uuid.uuid4().hex[:10]}"
+            sess_dir = SESSION_INBOX_DIR / req_id
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            zpath = sess_dir / "init.zip"
+            zpath.write_bytes(raw)
+            try:
+                with zipfile.ZipFile(zpath, "r") as zf:
+                    bad = zf.testzip()
+                    if bad:
+                        raise ValueError(f"повреждён архив сессии: {bad}")
+                    names = set(zf.namelist())
+                    if "manifest.json" not in names or "settings.json" not in names:
+                        raise ValueError("в архиве отсутствуют manifest.json или settings.json")
+                    manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                    if manifest.get("format") != _SESSION_SHARE_FORMAT:
+                        raise ValueError("неподдерживаемый формат пакета сессии")
+                    (sess_dir / "manifest.json").write_bytes(zf.read("manifest.json"))
+                    (sess_dir / "settings.json").write_bytes(zf.read("settings.json"))
+                    if "realty.db" in names:
+                        db_out = sess_dir / "realty.db"
+                        with zf.open("realty.db") as sf, open(db_out, "wb") as df:
+                            shutil.copyfileobj(sf, df)
+                        _validate_sqlite_snapshot(db_out)
+            except Exception as e:
+                shutil.rmtree(sess_dir, ignore_errors=True)
+                raise HTTPException(400, f"Некорректный пакет сессии: {e}")
+            finally:
+                zpath.unlink(missing_ok=True)
+
+            inc = dict(manifest.get("included") or {})
+            expect_imgs = bool(inc.get("images")) and bool(manifest.get("images_manifest"))
+            item = {
+                "req_id": req_id,
+                "kind": "session_share",
+                "received_at": _now_ts(),
+                "from_device_id": peer["device_id"],
+                "from_device_name": str(manifest.get("from_device_name") or peer.get("name") or "Устройство LAN"),
+                "session_id": str(manifest.get("session_id") or ""),
+                "session_name": str(manifest.get("session_name") or "Сессия"),
+                "region_summary": str(manifest.get("region_summary") or ""),
+                "included": inc,
+                "counts": dict(manifest.get("counts") or {}),
+                "sess_dir": str(sess_dir),
+                "images_received": 0,
+            }
+            if not expect_imgs:
+                with svc._lock:
+                    s_map = svc._load_session_inbox()
+                    s_map[req_id] = item
+                    svc._save_session_inbox(s_map)
+                svc._record_history(
+                    kind="session_share",
+                    peer_id=peer["device_id"],
+                    peer_name=item["from_device_name"],
+                    req_id=req_id,
+                    title=f"Предложена сессия «{item['session_name']}»",
+                    detail=f"Регион: {item['region_summary']} · объявл.: {item['counts'].get('listings', 0)}",
+                )
+                return {"ok": True, "req_id": req_id, "expect_images": False, "queued": True}
+
+            with svc._lock:
+                svc._share_sessions[req_id] = item
+            return {"ok": True, "req_id": req_id, "expect_images": True, "queued": False}
+
+        @app.post("/sync/push/session/images/{req_id}")
+        async def push_session_images(req_id: str, request: Request):
+            try:
+                peer = svc._authenticate_request(request)
+            except LanAuthError as e:
+                raise HTTPException(401, str(e))
+            with svc._lock:
+                sess = svc._share_sessions.get(req_id)
+                if sess is None:
+                    raise HTTPException(404, "Сессия передачи не найдена или завершена")
+                if sess.get("from_device_id") != peer["device_id"]:
+                    raise HTTPException(403, "Сессия принадлежит другому устройству")
+            raw = await _read_checked_body(request, MAX_DB_BYTES)
+            sess_dir = Path(sess["sess_dir"])
+            img_root = sess_dir / "images"
+            img_root.mkdir(parents=True, exist_ok=True)
+            recv_cnt = 0
+            zp = sess_dir / "imgs.zip.part"
+            zp.write_bytes(raw)
+            try:
+                if raw:
+                    with zipfile.ZipFile(zp, "r") as zf:
+                        for info in zf.infolist():
+                            if info.is_dir():
+                                continue
+                            name = info.filename.replace("\\", "/")
+                            if name.startswith("images/"):
+                                name = name[7:]
+                            parsed = _safe_img_rel(name)
+                            if not parsed:
+                                continue
+                            src, _, _, fname = parsed
+                            out_dir = img_root / src
+                            out_dir.mkdir(parents=True, exist_ok=True)
+                            target = out_dir / fname
+                            if not target.resolve().is_relative_to(img_root.resolve()):
+                                continue
+                            with zf.open(info) as sf, open(target, "wb") as df:
+                                shutil.copyfileobj(sf, df)
+                            recv_cnt += 1
+            except Exception as e:
+                raise HTTPException(400, f"Некорректный пакет фото сессии: {e}")
+            finally:
+                zp.unlink(missing_ok=True)
+
+            with svc._lock:
+                svc._share_sessions.pop(req_id, None)
+                item = dict(sess)
+                item["images_received"] = recv_cnt
+                s_map = svc._load_session_inbox()
+                s_map[req_id] = item
+                svc._save_session_inbox(s_map)
+            svc._record_history(
+                kind="session_share",
+                peer_id=peer["device_id"],
+                peer_name=item["from_device_name"],
+                req_id=req_id,
+                title=f"Предложена сессия «{item['session_name']}»",
+                detail=f"Регион: {item['region_summary']} · объявл.: {item['counts'].get('listings', 0)}, фото: {recv_cnt}",
+            )
+            return {"ok": True, "req_id": req_id, "received_images": recv_cnt, "queued": True}
+
         @app.post("/sync/push/cards")
         async def push_cards(request: Request):
             try:
                 peer = svc._authenticate_request(request)
             except LanAuthError as e:
                 raise HTTPException(401, str(e))
+            svc._check_session_match(request)
             raw = await _read_checked_body(request, MAX_CARDS_BYTES, empty_msg="Пустой архив")
             return svc._enqueue_bundle_bytes(peer, raw, "cards")
 
@@ -6049,6 +6672,7 @@ class LanService:
                 peer = svc._authenticate_request(request)
             except LanAuthError as e:
                 raise HTTPException(401, str(e))
+            svc._check_session_match(request)
             raw = await _read_checked_body(request, MAX_CARDS_BYTES, empty_msg="Пустой архив")
             return svc._enqueue_bundle_bytes(peer, raw, "favorites")
 
@@ -6058,6 +6682,7 @@ class LanService:
                 peer = svc._authenticate_request(request)
             except LanAuthError as e:
                 raise HTTPException(401, str(e))
+            svc._check_session_match(request)
             if runner.manager.any_running():
                 raise HTTPException(409, "Идёт сбор объявлений — приём базы временно недоступен")
 
@@ -6159,6 +6784,7 @@ class LanService:
                 peer = svc._authenticate_request(request)
             except LanAuthError as e:
                 raise HTTPException(401, str(e))
+            svc._check_session_match(request)
             with svc._lock:
                 sess = svc._db_sessions.get(req_id)
                 if sess is None:
@@ -6237,6 +6863,7 @@ class LanService:
                 peer = svc._authenticate_request(request)
             except LanAuthError as e:
                 raise HTTPException(401, str(e))
+            svc._check_session_match(request)
             lcfg = _normalize_live_cfg(peer.get("live_cfg_json"))
             if not lcfg["accept_spotlight"]:
                 return {"ok": False, "ignored": True}
@@ -6284,6 +6911,7 @@ class LanService:
                 svc._authenticate_request(request)
             except LanAuthError as e:
                 raise HTTPException(401, str(e))
+            svc._check_session_match(request)
             src = str(source or "").strip()
             sid = str(source_id or "").strip()
             if not src or not sid:
@@ -6311,6 +6939,7 @@ class LanService:
                 peer = svc._authenticate_request(request)
             except LanAuthError as e:
                 raise HTTPException(401, str(e))
+            svc._check_session_match(request)
             if runner.manager.any_running():
                 raise HTTPException(409, "На этом устройстве идёт сбор — попробуйте чуть позже")
             try:
@@ -6324,6 +6953,7 @@ class LanService:
                 peer = svc._authenticate_request(request)
             except LanAuthError as e:
                 raise HTTPException(401, str(e))
+            svc._check_session_match(request)
             body = await request.json()
             if not isinstance(body, dict):
                 raise HTTPException(400, "Ожидался JSON-объект")
@@ -6396,6 +7026,7 @@ class LanService:
                 peer = svc._authenticate_request(request)
             except LanAuthError as e:
                 raise HTTPException(401, str(e))
+            svc._check_session_match(request)
             body = await request.json()
             if not isinstance(body, dict):
                 raise HTTPException(400, "Ожидался JSON-объект")
@@ -6469,6 +7100,7 @@ class LanService:
                 peer = svc._authenticate_request(request)
             except LanAuthError as e:
                 raise HTTPException(401, str(e))
+            svc._check_session_match(request)
             body = await request.json()
             if not isinstance(body, dict):
                 raise HTTPException(400, "Ожидался JSON-объект")
@@ -6560,6 +7192,7 @@ class LanService:
                 svc._authenticate_request(request)
             except LanAuthError as e:
                 raise HTTPException(401, str(e))
+            svc._check_session_match(request)
             con = db.connect()
             try:
                 counts = _marks_counts(con)
@@ -6573,6 +7206,7 @@ class LanService:
                 svc._authenticate_request(request)
             except LanAuthError as e:
                 raise HTTPException(401, str(e))
+            svc._check_session_match(request)
             try:
                 sel_items = _normalize_mark_items(items)
             except ValueError as e:
@@ -6592,6 +7226,7 @@ class LanService:
                 peer = svc._authenticate_request(request)
             except LanAuthError as e:
                 raise HTTPException(401, str(e))
+            svc._check_session_match(request)
             raw = await _read_checked_body(request, MAX_MARKS_BYTES, empty_msg="Пустой пакет отметок")
             return svc._enqueue_marks_bytes(peer, raw)
 
@@ -6744,3 +7379,11 @@ def open_network_settings():
 
 def reset_runtime_cache():
     service.reset_runtime_cache()
+
+
+def on_session_switched(ctx=None):
+    service.on_session_switched(ctx)
+
+
+def share_session(peer_id: str, options: dict | None = None):
+    return service.share_session(peer_id, options=options)

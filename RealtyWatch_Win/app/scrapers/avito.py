@@ -57,6 +57,8 @@ def _arrived_js(page):
             " || (%s)())" % (page, captcha.OVERLAY_JS))
 
 _TITLE = re.compile(r"(?:(\d+)-к\.|(студия)|(своб\. планировка))[^,]*,\s*([\d\s,\.]+)\s*м²(?:,\s*(\d+)/(\d+)\s*эт)?", re.I)
+_HOUSE_AREA = re.compile(r"([\d\s,\.]+)\s*м²", re.I)
+_PLOT_AREA = re.compile(r"([\d\s,\.]+)\s*(сот\.?|соток|сотки|га)\b", re.I)
 
 
 def _txt(el):
@@ -98,13 +100,36 @@ def _clean_address(s):
 
 def parse_title(title):
     t = rules.fix_homoglyphs(title or "").replace("\xa0", " ")
-    out = {"is_share": t.lower().startswith("доля"), "is_apartments": "апартамент" in t.lower()}
+    low = t.lower()
+    out = {"is_share": low.startswith("доля"), "is_apartments": "апартамент" in low}
     m = _TITLE.search(t)
     if m:
+        out["property_type"] = "flat"
         out["rooms"] = int(m.group(1)) if m.group(1) else (0 if m.group(2) else None)
         out["area"] = to_float(m.group(4))
         out["floor"] = to_int(m.group(5))
         out["floors"] = to_int(m.group(6))
+        return out
+    if "таунхаус" in low:
+        out["property_type"] = "townhouse"
+    elif "дача" in low:
+        out["property_type"] = "dacha"
+    elif "участок" in low or "земл" in low:
+        out["property_type"] = "land"
+    elif any(w in low for w in ("дом", "коттедж", "дуплекс", "вилла")):
+        out["property_type"] = "house"
+    else:
+        out["property_type"] = "flat"
+    pm = _PLOT_AREA.search(t)
+    if pm:
+        val = to_float(pm.group(1))
+        if val is not None:
+            unit = pm.group(2).lower()
+            out["plot_area"] = round(val * 100.0, 2) if unit.startswith("га") else val
+    if out["property_type"] != "land":
+        hm = _HOUSE_AREA.search(t)
+        if hm:
+            out["area"] = to_float(hm.group(1))
     return out
 
 
@@ -151,16 +176,38 @@ class Avito(Scraper):
         head = (html or "")[:6000]
         return "Доступ ограничен" in head or "firewall-container" in (html or "")[:50000] or "/blocked" in url
 
-    def _page_url(self, page):
+    def _page_url(self, page, base_url=None):
         f = self.cfg["filters"]
-        parts = urlsplit(self.site["search_url"])
-        q = [("pmin", f["price_min"]), ("pmax", f["price_max"]), ("s", 104)]  # s=104 — по дате
+        parts = urlsplit(base_url or self.site["search_url"])
+        q = []
+        if f.get("price_min") is not None:
+            q.append(("pmin", f["price_min"]))
+        if f.get("price_max") is not None:
+            q.append(("pmax", f["price_max"]))
+        q.append(("s", 104))  # s=104 — по дате
         if page > 1:
             q.append(("p", page))
         return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q), ""))
 
+    def _category_urls(self):
+        pts = list((self.cfg.get("filters") or {}).get("property_types") or ["flat"])
+        base_parts = [p for p in urlsplit(self.site["search_url"]).path.strip("/").split("/") if p]
+        slug = base_parts[0] if base_parts else "rossiya"
+        extra_urls = self.site.get("urls") or {}
+        out = []
+        if "flat" in pts:
+            out.append(("flat", self.site["search_url"]))
+        if any(p in pts for p in ("house", "townhouse", "dacha")):
+            out.append(("house", extra_urls.get("house") or f"{BASE}/{slug}/doma_dachi_kottedzhi/prodam"))
+        if "land" in pts:
+            out.append(("land", extra_urls.get("land") or f"{BASE}/{slug}/zemelnye_uchastki/prodam"))
+        return out or [("flat", self.site["search_url"])]
+
     def _region_prefix(self):
-        return "/" + urlsplit(self.site["search_url"]).path.strip("/").split("/")[0] + "/"
+        if self.site.get("strict_prefix") is False:
+            return "/"
+        parts = [p for p in urlsplit(self.site["search_url"]).path.strip("/").split("/") if p]
+        return ("/" + parts[0] + "/") if parts else "/"
 
     def _get_item_html(self, item):
         """Страница объявления — в новой вкладке кликом по его карточке в выдаче, как человек;
@@ -193,10 +240,10 @@ class Avito(Scraper):
     def _cards(doc):
         return {it.get("data-item-id"): it for it in doc.xpath(_SERP_CARDS) if it.get("data-item-id")} if doc is not None else {}
 
-    def _load_page(self, page):
+    def _load_page(self, page, base_url=None):
         """Страница выдачи: (заявлено сайтом, [(номер, данные для поисковиков или None, карточка или None)], сводка).
         Карточки — со страницы после загрузки и из ответа сервера: что есть хоть где-то, то и берётся."""
-        res = self._get_search_html(self._page_url(page), page)
+        res = self._get_search_html(self._page_url(page, base_url=base_url), page)
         dom_html, raw_html = res if isinstance(res, tuple) else (res, None)
         self._last_html = (dom_html, raw_html)
         doc = lxml.html.fromstring(dom_html)
@@ -217,30 +264,38 @@ class Avito(Scraper):
         return count, entries, {"dom": len(cards), "raw": len(raw_cards) if raw is not None else None}
 
     def listings(self):
-        ck = self.checkpoint
-        if ck.get("pass_finished"):
+        cats = self._category_urls()
+        if len(cats) == 1 and cats[0][0] == "flat":
+            yield from self._listings_for_url(cats[0][1], "flat")
+            return
+        seen_all = set()
+        for kind, url in cats:
+            self.log(f"категория Авито: {kind}")
+            for item in self._listings_for_url(url, kind, use_checkpoint=False, external_seen=seen_all):
+                yield item
+
+    def _listings_for_url(self, base_url, default_pt="flat", use_checkpoint=True, external_seen=None):
+        ck = self.checkpoint if use_checkpoint else {}
+        if use_checkpoint and ck.get("pass_finished"):
             ck.clear()
         page = int(ck.get("page", 1))
         pages = int(ck.get("pages", 1))
         limit = self.site.get("max_pages", 40)
-        seen = set(ck.get("seen") or ())
+        seen = set(ck.get("seen") or ()) if use_checkpoint else (external_seen if external_seen is not None else set())
         declared = ck.get("declared")
         prefix = self._region_prefix()
         if page > 1:
             self.log(f"продолжение со страницы {page}" + (f" из {min(pages, limit)}" if pages > 1 else ""))
             self.progress(page=page - 1, pages=min(pages, limit), total=declared)
         while page <= pages and page <= limit:
-            count, entries, got = self._load_page(page)
-            # Страница без счётчика и без объявлений — не выдача (после капчи сайт открывает другую страницу).
-            # Объявления, которые все уже были на прошлых страницах, — сайт вернул не ту страницу.
-            # Это сбой, а не конец списка: повторяем, а затем прерываем прогон без снятия объявлений.
+            count, entries, got = self._load_page(page, base_url=base_url)
             stale = entries and all(sid in seen for sid, _, _ in entries)
             if count is None and not entries or (not entries and page < pages) or (stale and page < pages):
                 what = "без списка объявлений" if not entries else "с объявлениями прошлых страниц"
                 self.log(f"страница {page}/{pages} пришла {what} — повторяю")
                 self.snapshot_last(f"страница {page} {what}")
                 self.wait()
-                count, entries, got = self._load_page(page)
+                count, entries, got = self._load_page(page, base_url=base_url)
                 stale = entries and all(sid in seen for sid, _, _ in entries)
                 if count is None and not entries or (not entries and page < pages) or (stale and page < pages):
                     self.snapshot_last(f"страница {page} {what} повторно")
@@ -248,7 +303,6 @@ class Avito(Scraper):
             if count:
                 pages, declared = math.ceil(count / PER_PAGE), count
             if page < pages and len(entries) < PER_PAGE and not self._sparse_saved:
-                # Сервер прислал на странице меньше карточек, чем положено, — сохранить её, чтобы разобраться почему
                 self._sparse_saved = True
                 dom_html, raw_html = self._last_html
                 self.runlog.snapshot(dom_html, f"страница {page} — {len(entries)} из {PER_PAGE}, после загрузки")
@@ -257,7 +311,7 @@ class Avito(Scraper):
             page_seen = set(seen)
             batch = []
             for sid, offer, card in entries:
-                item = (self._from_list(card, prefix) if card is not None else None) or (self._from_ld(offer, prefix) if offer else None)
+                item = (self._from_list(card, prefix, default_pt=default_pt) if card is not None else None) or (self._from_ld(offer, prefix, default_pt=default_pt) if offer else None)
                 if item and offer and not item.get("price"):
                     item["price"] = to_int(offer.get("price"))
                 if item and item["source_id"] not in page_seen:
@@ -268,17 +322,22 @@ class Avito(Scraper):
                    else f"карточек на странице {got['dom']}")
             self.log(f"страница {page}/{pages}: {len(entries)} объявлений ({src}), новых в прогоне {len(batch)}")
             yield from batch
+            if external_seen is not None:
+                external_seen.update(page_seen)
             seen = page_seen
-            if not entries:  # пустая только последняя страница (пустая в середине — ошибка выше)
+            if not entries:
                 page = pages + 1
-                self.save_checkpoint(page=page, pages=pages, declared=declared, seen=sorted(seen))
+                if use_checkpoint:
+                    self.save_checkpoint(page=page, pages=pages, declared=declared, seen=sorted(seen))
                 break
             page += 1
-            self.save_checkpoint(page=page, pages=pages, declared=declared, seen=sorted(seen))
+            if use_checkpoint:
+                self.save_checkpoint(page=page, pages=pages, declared=declared, seen=sorted(seen))
             if page <= pages and page <= limit:
                 self.wait()
-        self.finish(page, pages, limit, len(seen), declared)
-        ck["pass_finished"] = True
+        if use_checkpoint:
+            self.finish(page, pages, limit, len(seen), declared)
+            ck["pass_finished"] = True
 
     def _is_closed_stub(self, doc, html, url):
         """Заглушка удалённого/закрытого объявления Авито (HTTP 200 без item-view/item-id и без closedItem)."""
@@ -356,7 +415,7 @@ class Avito(Scraper):
         price = to_int(re.sub(r"\D", "", _txt(next(iter(doc.xpath('//*[@data-marker="item-view/item-price"]')), None))))
         return "active", "на Авито объявление открыто, но не попало в поиск (цена или параметры вне фильтра)", price
 
-    def _from_list(self, it, prefix):
+    def _from_list(self, it, prefix, default_pt="flat"):
         a = next(iter(it.xpath('.//a[@data-marker="item-title"]')), None)
         if a is None:
             return None
@@ -365,6 +424,9 @@ class Avito(Scraper):
             return None
         title = _txt(a)
         t = parse_title(title)
+        pt = t.get("property_type") or default_pt
+        if pt == "flat" and default_pt != "flat":
+            pt = default_pt
         price = to_int(next(iter(it.xpath('.//meta[@itemprop="price"]/@content')), None))
         area = t.get("area")
         paras = [_txt(p) for p in it.xpath(".//p")]
@@ -380,6 +442,8 @@ class Avito(Scraper):
             "price_m2": round(price / area) if price and area else None,
             "rooms": t.get("rooms"),
             "area": area,
+            "plot_area": t.get("plot_area"),
+            "property_type": pt,
             "floor": t.get("floor"),
             "floors": t.get("floors"),
             "address": address,
@@ -392,7 +456,7 @@ class Avito(Scraper):
             "raw": {"apartments": t["is_apartments"]},
         }
 
-    def _from_ld(self, offer, prefix):
+    def _from_ld(self, offer, prefix, default_pt="flat"):
         """Объявление из данных для поисковиков, когда карточку браузер не дорисовал: название, цена, фото.
         Адрес и описание берутся из базы, если объявление уже было, иначе — со страницы объявления (enrich)."""
         path = urlsplit(offer.get("url") or "").path
@@ -401,6 +465,9 @@ class Avito(Scraper):
             return None
         title = rules.fix_homoglyphs((offer.get("name") or "").replace("\xa0", " "))
         t = parse_title(title)
+        pt = t.get("property_type") or default_pt
+        if pt == "flat" and default_pt != "flat":
+            pt = default_pt
         price, area = to_int(offer.get("price")), t.get("area")
         img = offer.get("image")
         return {
@@ -412,6 +479,8 @@ class Avito(Scraper):
             "price_m2": round(price / area) if price and area else None,
             "rooms": t.get("rooms"),
             "area": area,
+            "plot_area": t.get("plot_area"),
+            "property_type": pt,
             "floor": t.get("floor"),
             "floors": t.get("floors"),
             "address": None,
@@ -446,9 +515,18 @@ class Avito(Scraper):
             item["renovation"] = RENOVATION.get(raw_reno.lower()) or rules.renovation_from_text(raw_reno)
         item["living_area"] = to_float((params.get("жилая площадь") or "").replace("м²", ""))
         item["kitchen_area"] = to_float((params.get("площадь кухни") or "").replace("м²", ""))
-        item["building_type"] = params.get("тип дома")
+        if not item.get("area") and params.get("площадь дома"):
+            item["area"] = to_float(params["площадь дома"].replace("м²", ""))
+        if params.get("площадь участка"):
+            raw_pa = params["площадь участка"].lower()
+            pv = to_float(re.sub(r"[^\d,\.]", "", raw_pa))
+            if pv is not None:
+                item["plot_area"] = round(pv * 100.0, 2) if "га" in raw_pa else pv
+        item["building_type"] = params.get("тип дома") or params.get("материал стен")
         item["build_year"] = to_int(params.get("год постройки"))
         item["floors"] = to_int(params.get("этажей в доме")) or item.get("floors")
+        if item.get("rooms") is None and params.get("количество комнат"):
+            item["rooms"] = to_int(params["количество комнат"])
         if params.get("способ продажи"):
             item.setdefault("raw", {})["sale_method"] = params["способ продажи"]
         addr = doc.xpath('//h2[normalize-space(.)="Расположение"]/following::span[normalize-space(.)][1]')

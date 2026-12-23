@@ -54,6 +54,7 @@ class RunManager:
         self.run_launch = {}          # сайт → launch_key
         self._launch_seq = 0
         self.on_launch_done = []
+        self.session_id = "yalta-default"
 
     def _log(self, source, msg):
         with self.lock:
@@ -226,6 +227,16 @@ class RunManager:
     def any_running(self):
         return any(self.running(s) for s in list(self.threads))
 
+    def reset_for_session(self, session_id):
+        """Сбрасывает оперативный кэш статусов при переключении активной сессии."""
+        with self.lock:
+            self.session_id = str(session_id or "yalta-default")
+            self.status.clear()
+            self.runlogs.clear()
+            self.launches.clear()
+            self.run_launch.clear()
+            self._hydrated_db = None
+
     def log(self, source, msg):
         self._log(source, msg)
 
@@ -240,6 +251,7 @@ class RunManager:
                     d["can_continue"] = False
                 status_out[k] = d
             return {
+                "session_id": self.session_id,
                 "status": status_out,
                 "journal": [j for j in self.journal if j["n"] > after],
             }
@@ -337,9 +349,16 @@ class RunManager:
         delay_lbl = f"{scraper.delay[0]:g}–{scraper.delay[1]:g}"
 
         if resume_id is None:
+            ff = cfg["filters"]
+            p_lo = f"{ff['price_min'] / 1e6:g}" if ff.get("price_min") is not None else "0"
+            p_hi = f"{ff['price_max'] / 1e6:g}" if ff.get("price_max") is not None else "∞"
+            a_lbl = f"от {ff['area_min']:g} м²" if ff.get("area_min") else "любая площадь"
+            if ff.get("area_max"):
+                a_lbl += f" до {ff['area_max']:g} м²"
+            pts_lbl = ", ".join(rules.PROPERTY_TYPE_LABELS.get(x, x) for x in (ff.get("property_types") or ["flat"]))
             rl.line(
                 f"прогон №{run_id}, {SOURCE_LABEL.get(source, source)}, режим {mode_lbl}, пауза {delay_lbl} с, "
-                f"фильтры {cfg['filters']['price_min'] / 1e6:g}–{cfg['filters']['price_max'] / 1e6:g} млн, от {cfg['filters']['area_min']} м²"
+                f"типы: {pts_lbl}, фильтры {p_lo}–{p_hi} млн, {a_lbl}"
             )
             lg(f"старт, режим {mode_lbl}")
         else:
@@ -658,13 +677,13 @@ class RunManager:
                 if existing.get(k) not in (None, ""):
                     item[k] = existing[k]
         if hasattr(scraper, "enrich") and not item.get("details_fetched") and scraper.site.get("details", True):
-            pre = [r for r in rules.evaluate(dict(item), dict(f, renovation="off"))]
+            pre = [r for r in rules.evaluate(dict(item), dict(f, renovation="off"), region=cfg.get("region"))]
             if not pre and counts["details"] < scraper.site.get("max_details", 400):
                 scraper.wait()
                 scraper.enrich(item)
                 counts["details"] += 1
-        item["zone"] = geo.classify(item, cfg["zone"])
-        item["excluded"] = rules.evaluate(item, f)
+        item["zone"] = geo.classify(item, cfg["zone"], region=cfg.get("region"))
+        item["excluded"] = rules.evaluate(item, f, region=cfg.get("region"))
         res = db.upsert(con, item, run_id, baseline)
         dedupe.assign(con, item["source"], item["source_id"])  # объединение с дублями на лету
         con.commit()

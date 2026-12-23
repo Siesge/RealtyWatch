@@ -811,8 +811,8 @@ def _upsert_imported_listing(con, inc_row, loc_row, cfg, item_is_stale):
     flags = dict(inc_row.get("flags") or {})
     item_eval = dict(inc_row)
     item_eval["flags"] = {}
-    zone = geo.classify(item_eval, cfg["zone"])
-    reasons = rules.evaluate(item_eval, cfg["filters"])
+    zone = geo.classify(item_eval, cfg["zone"], region=cfg.get("region"))
+    reasons = rules.evaluate(item_eval, cfg["filters"], region=cfg.get("region"))
     # Сохраняем признаки обременения/доли/торгов, если они уже были определены отправителем
     merged_flags = {**flags, **(item_eval.get("flags") or {})}
     excluded = "; ".join(reasons) or None

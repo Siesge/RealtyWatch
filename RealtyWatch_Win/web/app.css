@@ -1448,3 +1448,137 @@ tr.spotlighted td { background: color-mix(in srgb, var(--accent) 11%, transparen
 }
 .upd-dl-progress { display: grid; gap: 8px; padding: 4px 0; }
 @keyframes updSlide { from { margin-left: 0%; } to { margin-left: 62%; } }
+
+/* ---------- Переключатель сессий ---------- */
+.session-sw { position: relative; padding: 0 10px 10px; }
+.session-btn { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-2);
+  color: var(--text); cursor: pointer; text-align: left; }
+.session-btn:hover { border-color: var(--gold); }
+.session-btn-txt { display: flex; flex-direction: column; min-width: 0; }
+.session-btn-txt b { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.session-btn-txt small { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.session-btn svg { width: 15px; height: 15px; flex: 0 0 15px; fill: none; stroke: currentColor; stroke-width: 2; }
+.session-menu { position: absolute; left: 10px; right: 10px; top: calc(100% - 4px); z-index: 600;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 10px 28px rgba(0,0,0,.22); padding: 6px; display: flex; flex-direction: column; gap: 3px; max-height: 360px; overflow: auto; }
+.session-item { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 8px; cursor: pointer; }
+.session-item:hover { background: var(--surface-2); }
+.session-item.active { background: color-mix(in srgb, var(--gold) 15%, transparent); border: 1px solid color-mix(in srgb, var(--gold) 45%, transparent); }
+.session-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.session-item-main b { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.session-item-main small { font-size: 11px; color: var(--muted); }
+.session-item-acts { display: flex; gap: 2px; }
+.session-item-acts button { width: 24px; height: 24px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; }
+.session-item-acts button:hover { background: var(--line); color: var(--text); }
+.session-menu-sep { height: 1px; background: var(--line); margin: 4px 2px; }
+.session-add-btn { width: 100%; border: 1px dashed var(--line); border-radius: 8px; padding: 6px 8px;
+  background: transparent; color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer; }
+.session-add-btn:hover { border-color: var(--gold); color: var(--gold); }
+
+/* ---------- 3-зонный редактор A/B/C (круг / полигон) ---------- */
+.zone-bc-btn { display: inline-flex !important; align-items: center; justify-content: center; font-size: 10px !important;
+  font-weight: 700 !important; letter-spacing: -.02em; width: 30px !important; }
+.zone-bc-btn.on { background: color-mix(in srgb, #3E7BFA 20%, var(--surface)) !important; color: #3E7BFA !important; }
+.zone-tabs { display: flex; gap: 4px; margin-bottom: 6px; }
+.zone-tabs button { flex: 1; padding: 4px 6px; font-size: 11.5px; font-weight: 600; border-radius: 7px;
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--text); cursor: pointer; }
+.zone-tabs button.on { border-color: var(--gold); background: color-mix(in srgb, var(--gold) 22%, var(--surface)); }
+.zone-mode-seg { display: flex; gap: 4px; margin-bottom: 6px; }
+.zone-mode-seg button { flex: 1; padding: 4px 6px; font-size: 11.5px; border-radius: 7px;
+  border: 1px solid var(--line); background: transparent; color: var(--text); cursor: pointer; }
+.zone-mode-seg button.on { background: var(--text); color: var(--surface); border-color: var(--text); }
+.zone-poly-tools { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
+.zone-poly-tools button { font-size: 11px; padding: 3px 7px; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--surface-2); color: var(--text); cursor: pointer; }
+.zone-poly-tools button:hover { border-color: var(--gold); }
+.zone-poly-tools button:disabled { opacity: .45; cursor: not-allowed; }
+.poly-vtx { width: 14px; height: 14px; border-radius: 50%; background: #fff; border: 3px solid var(--gold);
+  box-shadow: 0 1px 4px rgba(0,0,0,.45); cursor: grab; }
+.poly-vtx.zB { border-color: #3E7BFA; }
+.poly-vtx.zC { border-color: #8A7AB8; }
+.poly-mid { width: 14px; height: 14px; border-radius: 50%; background: rgba(255,255,255,.8);
+  border: 2px dashed #555; opacity: .78; cursor: grab; box-shadow: 0 1px 3px rgba(0,0,0,.3); }
+.poly-mid:hover { opacity: 1; transform: scale(1.2); }
+.poly-mid:active { cursor: grabbing; }
+.poly-mid.dragging-vtx { border-style: solid; border-width: 3px; border-color: var(--gold); opacity: 1; transform: scale(1.1); }
+
+/* ---------- Выбор города / пресеты / OSM ---------- */
+.city-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(125px, 1fr)); gap: 6px; margin: 10px 0; }
+.city-chip { padding: 7px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface-2);
+  color: var(--text); font-size: 12.5px; cursor: pointer; text-align: left; }
+.city-chip:hover, .city-chip.on { border-color: var(--gold); background: color-mix(in srgb, var(--gold) 18%, var(--surface)); }
+.osm-search-row { display: flex; gap: 6px; margin: 10px 0; }
+.osm-search-row input { flex: 1; }
+.osm-results { display: flex; flex-direction: column; gap: 5px; max-height: 220px; overflow: auto; }
+.osm-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px;
+  border: 1px solid var(--line); border-radius: 9px; background: var(--surface-2); }
+.osm-row-txt { min-width: 0; }
+.osm-row-txt b { display: block; font-size: 12.5px; }
+.osm-row-txt small { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.geo-summary { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border-radius: 9px;
+  border: 1px solid var(--line); background: var(--surface-2); font-size: 12px; margin-bottom: 10px; }
+.geo-sum-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.url-parse-row { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
+.url-parse-row input { flex: 1; font-size: 12px; }
+.site-adv-box { margin-top: 10px; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; background: var(--surface-2); }
+.site-adv-box summary { cursor: pointer; font-weight: 600; font-size: 12.5px; }
+.site-adv-grid { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+
+/* ---------- LAN session badges & share ---------- */
+.lan-sess-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600;
+  padding: 2px 7px; border-radius: 999px; margin-left: 6px; vertical-align: middle; }
+.lan-sess-badge.ok { background: color-mix(in srgb, #1FAF6A 16%, transparent); color: #1FAF6A; }
+.lan-sess-badge.diff { background: color-mix(in srgb, #D98A1F 18%, transparent); color: #D98A1F; }
+.wiz-sec { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; background: var(--surface-2); }
+.wiz-sec h4 { margin: 0 0 8px; font-size: 13px; }
+.wiz-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.wiz-grid-2 label, .wiz-col label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+
+/* ---------- Расширенный мастер сессий, каталог РФ и редактор зон в модалке ---------- */
+.modal-card:has(.wide-win) { width: min(980px, 95vw); max-width: 980px; }
+.wide-win { display: flex; flex-direction: column; gap: 10px; }
+.wide-win h3 { margin: 0; }
+.wiz-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--line); padding-bottom: 8px; }
+.wiz-tab { padding: 6px 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface-2);
+  color: var(--text); font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.wiz-tab.on { border-color: var(--gold); background: color-mix(in srgb, var(--gold) 22%, var(--surface)); }
+.wiz-pane { display: flex; flex-direction: column; gap: 10px; }
+.cat-search-wrap { position: relative; }
+.cat-search-row { display: flex; gap: 6px; align-items: center; }
+.cat-search-row input { flex: 1; }
+.cat-dropdown { position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 900;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0,0,0,.22); max-height: 240px; overflow: auto; padding: 4px; }
+.cat-opt { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 10px; border-radius: 7px; cursor: pointer; font-size: 12.5px; }
+.cat-opt:hover { background: var(--surface-2); }
+.cat-opt-main { min-width: 0; }
+.cat-opt-main b { display: block; }
+.cat-opt-main small { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cat-src-tag { font-size: 10.5px; font-weight: 700; padding: 2px 6px; border-radius: 999px;
+  border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+.cat-src-tag.osm { color: #3E7BFA; border-color: color-mix(in srgb, #3E7BFA 45%, transparent); }
+.cat-empty-box { padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.wiz-map-shell { border: 1px solid var(--line); border-radius: 11px; overflow: hidden; background: var(--surface-2); }
+.wiz-map-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 9px; border-bottom: 1px solid var(--line); }
+.wiz-map-canvas { height: 340px; width: 100%; background: var(--surface); }
+.wiz-map-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 9px; border-top: 1px solid var(--line); font-size: 12px; }
+.prop-checks { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
+.prop-pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--surface); color: var(--text); font-size: 12.5px; cursor: pointer; user-select: none; }
+.prop-pill input { margin: 0; }
+.prop-pill:has(input:checked) { border-color: var(--gold); background: color-mix(in srgb, var(--gold) 18%, var(--surface)); font-weight: 600; }
+.live-zone-counts { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; }
+.live-zone-counts span { padding: 3px 8px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); }
+.pt-badge { background: rgba(20, 24, 30, .72); color: #fff; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+.wiz-auto-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px;
+  border-radius: 9px; border: 1px solid var(--line); background: var(--surface); margin-bottom: 10px; }
+.sites-auto-status { font-size: 12px; color: var(--muted); flex: 1; min-width: 220px; }
+.sites-auto-status.ok { color: #1FAF6A; font-weight: 600; }
+.sites-auto-status.busy { color: #3E7BFA; font-weight: 600; }
+.sites-auto-status.manual { color: #D98A1F; }
+.sites-auto-status.warn { color: #D9534F; }
+
+

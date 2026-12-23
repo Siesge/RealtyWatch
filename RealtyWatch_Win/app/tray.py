@@ -54,7 +54,8 @@ class Tray:
         self.window = window
         self.title = title
         self.click_view = "changes"
-        self.hint_shown = False
+        from . import settings
+        self.hint_shown = bool(settings.load().get("ui", {}).get("tray_hint_shown", False))
         self.quitting = False
         tray = self
 
@@ -116,12 +117,16 @@ class Tray:
 
     def hide(self):
         self.window.hide()
-        if not self.hint_shown:
+        from . import settings
+        if not self.hint_shown and not settings.load().get("ui", {}).get("tray_hint_shown", False):
             self.hint_shown = True
+            settings.mark_tray_hint_shown()
             # уведомление — отдельным потоком: по «Закрыть» этот метод держит поток окна
             threading.Thread(target=self.notify, daemon=True, args=(
                 "RealtyWatch свёрнут в трей",
                 "Сбор и автообновление продолжают работать. Клик по значку — открыть.")).start()
+        else:
+            self.hint_shown = True
 
     def notify(self, title, text, view=None):
         self.click_view = view

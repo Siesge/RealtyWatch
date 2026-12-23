@@ -8,7 +8,7 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import about, alerts, db, dedupe, exchange, geo, history, images, lan_sync, offsale, paths, purge, rules, runlog, settings, share, tiles, transfer, updater
+from . import about, alerts, db, dedupe, exchange, geo, history, images, lan_sync, offsale, paths, purge, regions, rules, runlog, sessions, settings, share, tiles, transfer, updater
 from .paths import EXPORTS, WEB
 from .runner import manager
 from .scrapers import SCRAPERS
@@ -44,6 +44,7 @@ def _format_listings(rows, hist, liked, disliked, notes, merged_keys, primaries,
         r["object_id"] = oid
         r["auto_group"] = auto_map.get(key, oid) if key in merged_keys else oid
         r["has_img"] = key in have_img
+        r["property_type"] = r.get("property_type") or "flat"
         # объявления нет в поиске сайта столько прогонов, что ссылка на него уже никуда не ведёт
         r["off_site"] = offsale.off_search(r)
     return rows
@@ -675,7 +676,9 @@ def get_settings():
 @app.post("/api/settings")
 def set_settings(cfg: dict = Body(...)):
     cur = settings.load()
-    for k in ("filters", "zone", "sites", "browser", "ui", "lan", "updates"):
+    zone_updated = False
+    region_updated = False
+    for k in ("filters", "zone", "region", "session_name", "sites", "browser", "ui", "lan", "updates"):
         if k in cfg:
             if k == "lan" and isinstance(cfg["lan"], dict):
                 prev_id = (cur.get("lan") or {}).get("device_id", "")
@@ -689,8 +692,23 @@ def set_settings(cfg: dict = Body(...)):
                 iv = str(merged_upd.get("interval") or "week")
                 merged_upd["interval"] = iv if iv in updater.INTERVAL_SECONDS else "week"
                 cur["updates"] = merged_upd
+            elif k == "region" and isinstance(cfg["region"], dict):
+                prev_reg = cur.get("region") or {}
+                merged_reg = {**prev_reg, **cfg["region"]}
+                for zk in ("zone_a", "zone_b", "zone_c"):
+                    if isinstance(cfg["region"].get(zk), dict) and isinstance(prev_reg.get(zk), dict):
+                        merged_reg[zk] = {**prev_reg[zk], **cfg["region"][zk]}
+                cur["region"] = merged_reg
+                region_updated = True
+            elif k == "zone" and isinstance(cfg["zone"], dict):
+                cur["zone"] = {**(cur.get("zone") or {}), **cfg["zone"]}
+                zone_updated = True
             else:
                 cur[k] = cfg[k]
+    if region_updated:
+        settings.sync_zone_fields(cur, prefer="region")
+    elif zone_updated:
+        settings.sync_zone_fields(cur, prefer="zone")
     settings.save(cur)
     if "lan" in cfg:
         lan_sync.reconfigure()
@@ -704,21 +722,358 @@ def reclassify():
     return _reclassify(settings.load())
 
 
+@app.get("/api/region/boundaries")
+def get_region_boundaries():
+    return geo.region_polygons_payload(settings.load())
+
+
+@app.get("/api/regions/presets")
+def get_region_presets():
+    return {"presets": regions.CITY_PRESETS}
+
+
+@app.get("/api/regions/osm/search")
+def search_region_osm(q: str = Query(..., min_length=1), limit: int = Query(6, ge=1, le=15)):
+    try:
+        return {"results": regions.search_osm_city(q, limit=limit)}
+    except Exception as e:
+        raise HTTPException(502, f"Ошибка запроса к OpenStreetMap: {e}")
+
+
+@app.post("/api/regions/osm/apply")
+def apply_region_osm(body: dict = Body(...)):
+    if manager.any_running():
+        raise HTTPException(409, "Идёт сбор данных — сменить регион можно после его окончания")
+    preset_id = body.get("preset_id")
+    query = body.get("query") or body.get("osm_id")
+    osm_type = body.get("osm_type") or "relation"
+    cfg = settings.load()
+    try:
+        if preset_id:
+            preset = regions.get_preset(preset_id)
+            if not preset:
+                raise HTTPException(400, f"Неизвестный пресет города: {preset_id}")
+            new_reg = regions.build_region_from_preset(preset)
+            if isinstance(preset.get("sites"), dict):
+                for s_name, s_vals in preset["sites"].items():
+                    if s_name in cfg.get("sites", {}):
+                        cfg["sites"][s_name].update(s_vals)
+        elif query is not None and str(query).strip():
+            new_reg = regions.fetch_osm_boundaries(str(query).strip(), osm_type=osm_type)
+        else:
+            raise HTTPException(400, "Укажите preset_id или query / osm_id")
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    except Exception as e:
+        raise HTTPException(502, f"Ошибка получения границ OSM: {e}")
+    if "filter_outside_c" in body:
+        new_reg["filter_outside_c"] = bool(body["filter_outside_c"])
+    cfg["region"] = new_reg
+    settings.sync_zone_fields(cfg, prefer="region")
+    settings.save(cfg)
+    res = _reclassify(cfg) if body.get("reclassify", True) else {"updated": 0, "objects": 0, "snapshots": 0}
+    return {"region": new_reg, "boundaries": geo.region_polygons_payload(cfg), "sites": cfg["sites"], **res}
+
+
+@app.post("/api/regions/parse-url")
+def parse_region_site_url(body: dict = Body(...)):
+    site = body.get("site")
+    url = body.get("url")
+    try:
+        return regions.parse_site_url(site, url)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/regions/catalog/search")
+def search_region_catalog(q: str = Query(""), osm: int = Query(1), limit: int = Query(12, ge=1, le=25)):
+    return {"results": regions.search_catalog(q, include_osm=bool(osm), limit=limit)}
+
+
+@app.post("/api/regions/resolve")
+def resolve_region_location(body: dict = Body(...)):
+    b = body if isinstance(body, dict) else {}
+    resolved = regions.resolve_location(b)
+    if b.get("apply"):
+        if manager.any_running():
+            raise HTTPException(409, "Идёт сбор данных — сменить регион можно после его окончания")
+        cfg = settings.load()
+        cfg["region"] = resolved["region"]
+        for sn, sv in (resolved.get("sites") or {}).items():
+            if sn in cfg.get("sites", {}) and isinstance(sv, dict):
+                cfg["sites"][sn].update(sv)
+        settings.sync_zone_fields(cfg, prefer="region")
+        settings.save(cfg)
+        resolved.update(_reclassify(cfg))
+    return resolved
+
+
+@app.post("/api/regions/resolve-from-map")
+def resolve_region_from_map(body: dict = Body(...)):
+    return regions.resolve_from_map(body if isinstance(body, dict) else {})
+
+
+@app.post("/api/session/update-full")
+def update_session_full(body: dict = Body(...)):
+    """Атомарное обновление активной сессии: имя, регион/границы A/B/C, типы и фильтры, источники + пересчёт БД."""
+    if manager.any_running():
+        raise HTTPException(409, "Идёт сбор данных — изменить настройки сессии можно после его окончания")
+    b = body if isinstance(body, dict) else {}
+    cfg = settings.load()
+    new_name = str(b.get("session_name") or cfg.get("session_name") or "").strip()
+    if new_name:
+        cfg["session_name"] = new_name
+    if isinstance(b.get("region"), dict):
+        prev_reg = cfg.get("region") or {}
+        merged_reg = {**prev_reg, **b["region"]}
+        for zk in ("zone_a", "zone_b", "zone_c"):
+            if isinstance(b["region"].get(zk), dict):
+                merged_reg[zk] = {**(prev_reg.get(zk) or {}), **b["region"][zk]}
+        cfg["region"] = merged_reg
+        settings.sync_zone_fields(cfg, prefer="region")
+    if isinstance(b.get("filters"), dict):
+        cfg["filters"] = settings.normalize_filters({**(cfg.get("filters") or {}), **b["filters"]})
+    if isinstance(b.get("sites"), dict):
+        for sn, sv in b["sites"].items():
+            if sn in cfg.get("sites", {}) and isinstance(sv, dict):
+                cfg["sites"][sn].update(sv)
+                if sn == "cian" and "regions" in sv and not sv.get("regions"):
+                    cfg["sites"]["cian"].pop("regions", None)
+    settings.save(cfg)
+
+    try:
+        ctx = sessions.manager.get_active()
+        if new_name:
+            sessions.manager.rename_session(ctx.id, new_name)
+        reg_name = str((cfg.get("region") or {}).get("display_name") or "")
+        if reg_name:
+            ctx.region_summary = reg_name
+            sessions.manager._save_registry()
+    except Exception:
+        pass
+
+    res = _reclassify(cfg)
+    return {
+        "settings": cfg,
+        "boundaries": geo.region_polygons_payload(cfg),
+        "sessions": sessions.manager.list_sessions(),
+        **res,
+    }
+
+
+@app.get("/api/sessions")
+def list_sessions():
+    return sessions.manager.list_sessions()
+
+
+@app.post("/api/sessions")
+def create_session(body: dict = Body(...)):
+    try:
+        ctx = sessions.manager.create_session(
+            body.get("name"),
+            preset_id=body.get("preset_id"),
+            region=body.get("region"),
+            filters=body.get("filters"),
+            sites=body.get("sites"),
+            switch=bool(body.get("switch", False)),
+        )
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"session": ctx.to_dict(), **sessions.manager.list_sessions()}
+
+
+@app.post("/api/sessions/{sid}/switch")
+def switch_session(sid: str):
+    try:
+        ctx = sessions.manager.switch_session(sid)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    return {"session": ctx.to_dict(), **sessions.manager.list_sessions()}
+
+
+@app.post("/api/sessions/{sid}/rename")
+def rename_session(sid: str, body: dict = Body(...)):
+    try:
+        ctx = sessions.manager.rename_session(sid, body.get("name"))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    return {"session": ctx.to_dict(), **sessions.manager.list_sessions()}
+
+
+@app.post("/api/sessions/{sid}/delete")
+def delete_session(sid: str, body: dict = Body(default={})):
+    b = body if isinstance(body, dict) else {}
+    try:
+        sessions.manager.delete_session(sid, delete_files=bool(b.get("delete_files", True)))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    return {"ok": True, **sessions.manager.list_sessions()}
+
+
+@app.post("/api/lan/share/session")
+def lan_share_session(body: dict = Body(...)):
+    peer_id = str(body.get("peer_id") or "").strip()
+    if not peer_id:
+        raise HTTPException(400, "Укажите peer_id получателя")
+    try:
+        return lan_sync.share_session(peer_id, options=body.get("options") or body)
+    except lan_sync.LanNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/region/boundary")
+def set_region_boundary(body: dict = Body(...)):
+    """Сохраняет изменения границы A, B или C (круг или полигон) и пересчитывает зоны в БД."""
+    if manager.any_running():
+        raise HTTPException(409, "Идёт сбор данных — границы можно изменить после его окончания")
+    letter = str(body.get("zone") or "A").strip().upper()
+    zmap = {"A": "zone_a", "B": "zone_b", "C": "zone_c"}
+    if letter not in zmap:
+        raise HTTPException(400, "zone должен быть A, B или C")
+    zkey = zmap[letter]
+    cfg = settings.load()
+    reg = cfg.setdefault("region", {})
+    bdef = dict(reg.get(zkey) or {})
+
+    if "filter_outside_c" in body:
+        reg["filter_outside_c"] = bool(body["filter_outside_c"])
+    if body.get("label"):
+        bdef["label"] = str(body["label"]).strip()
+    if body.get("short_label"):
+        bdef["short_label"] = str(body["short_label"]).strip()
+
+    if body.get("reset_osm"):
+        if bdef.get("polygon_file") or bdef.get("osm_polygon"):
+            bdef["polygon"] = bdef.get("osm_polygon") or None
+            bdef["mode"] = "polygon"
+            bdef["source"] = "osm"
+        else:
+            raise HTTPException(400, "Для этой зоны нет исходной границы OSM")
+    else:
+        max_r = 50_000 if letter == "A" else 150_000
+        mode = body.get("mode") or bdef.get("mode") or "circle"
+        if mode not in ("circle", "polygon"):
+            raise HTTPException(400, "mode должен быть circle или polygon")
+        if mode == "circle":
+            try:
+                c_raw = body.get("center") if "center" in body else bdef.get("center")
+                r_raw = body.get("radius_m") if "radius_m" in body else bdef.get("radius_m")
+                lat, lon = float(c_raw[0]), float(c_raw[1])
+                radius = float(r_raw)
+            except (TypeError, ValueError, IndexError):
+                raise HTTPException(400, "нужны центр [широта, долгота] и радиус в метрах")
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180) or not (50 <= radius <= max_r):
+                raise HTTPException(400, f"центр или радиус вне допустимых значений (50 м – {max_r // 1000} км)")
+            bdef["mode"] = "circle"
+            bdef["center"] = [round(lat, 6), round(lon, 6)]
+            bdef["radius_m"] = round(radius)
+            # При переключении в круг сохраняем «спящий» полигон, если его не сбросили явно
+            if "polygon" in body and body["polygon"] is None:
+                bdef["polygon"] = None
+            bdef["source"] = "manual"
+        else:
+            poly = body.get("polygon")
+            if poly is None:
+                poly = bdef.get("polygon")
+                if not poly and bdef.get("polygon_file"):
+                    poly = geo._polygon(bdef["polygon_file"])
+            if not isinstance(poly, list) or len(poly) < 3:
+                raise HTTPException(400, "полигон должен содержать минимум 3 точки")
+            clean_poly = []
+            for p in poly:
+                try:
+                    plat, plon = float(p[0]), float(p[1])
+                except (TypeError, ValueError, IndexError):
+                    raise HTTPException(400, "некорректные координаты точки полигона")
+                if not (-90 <= plat <= 90 and -180 <= plon <= 180):
+                    raise HTTPException(400, "координаты точки полигона вне допустимого диапазона")
+                clean_poly.append([round(plat, 6), round(plon, 6)])
+            if body.get("simplify"):
+                tol = float(body.get("tolerance_m") or (80.0 if letter == "B" else 150.0 if letter == "C" else 30.0))
+                clean_poly = geo.simplify_polygon(clean_poly, tolerance_m=tol, max_points=int(body.get("max_points") or 60))
+            bdef["mode"] = "polygon"
+            bdef["polygon"] = clean_poly
+            # Обновляем центр как центроид полигона (удобно для возврата в круг)
+            bdef["center"] = [
+                round(sum(p[0] for p in clean_poly) / len(clean_poly), 6),
+                round(sum(p[1] for p in clean_poly) / len(clean_poly), 6),
+            ]
+            bdef["source"] = "manual"
+
+    reg[zkey] = bdef
+    settings.sync_zone_fields(cfg, prefer="region")
+    settings.save(cfg)
+
+    con = db.connect()
+    try:
+        before = {(r["source"], r["source_id"]): r["zone"] for r in con.execute("SELECT source, source_id, zone FROM listings")}
+    finally:
+        con.close()
+    res = _reclassify(cfg)
+    con = db.connect()
+    try:
+        after = {(r["source"], r["source_id"]): r["zone"] for r in con.execute("SELECT source, source_id, zone FROM listings")}
+    finally:
+        con.close()
+    res["moved_in"] = sum(1 for k, z in after.items() if z == letter and before.get(k) != letter)
+    res["moved_out"] = sum(1 for k, z in after.items() if z != letter and before.get(k) == letter)
+    res["zone"] = letter
+    res["boundaries"] = geo.region_polygons_payload(cfg)
+    manager.log("db", f"граница {letter} обновлена ({bdef.get('mode')}); "
+                      f"вошло {res['moved_in']}, вышло {res['moved_out']} объявлений; "
+                      f"история рынка пересчитана ({res['snapshots']} проверок)")
+    return res
+
+
 @app.post("/api/zone")
 def set_zone(body: dict = Body(...)):
-    """Новый круг (зона A) с карты: сохранить, пересчитать зоны всех объявлений и историю рынка."""
+    """Новая зона A с карты (круг или полигон): сохранить, пересчитать зоны всех объявлений и историю рынка."""
     if manager.any_running():
-        raise HTTPException(409, "Идёт сбор данных — круг можно изменить после его окончания")
-    try:
-        lat, lon = (float(x) for x in body["center"])
-        radius = float(body["radius_m"])
-    except (KeyError, TypeError, ValueError):
-        raise HTTPException(400, "нужны центр [широта, долгота] и радиус в метрах")
-    if not (-90 <= lat <= 90 and -180 <= lon <= 180) or not (50 <= radius <= 50_000):
-        raise HTTPException(400, "центр или радиус вне допустимых значений (радиус 50 м – 50 км)")
+        raise HTTPException(409, "Идёт сбор данных — зону можно изменить после его окончания")
     cfg = settings.load()
     old = dict(cfg["zone"])
-    cfg["zone"].update(center=[round(lat, 6), round(lon, 6)], radius_m=round(radius), polygon=None)
+    poly = body.get("polygon")
+    mode = body.get("mode") or ("polygon" if (isinstance(poly, list) and len(poly) >= 3) else "circle")
+    if mode == "polygon" and isinstance(poly, list) and len(poly) >= 3:
+        clean_poly = []
+        for p in poly:
+            try:
+                plat, plon = float(p[0]), float(p[1])
+            except (TypeError, ValueError, IndexError):
+                raise HTTPException(400, "некорректные координаты точки полигона")
+            if not (-90 <= plat <= 90 and -180 <= plon <= 180):
+                raise HTTPException(400, "координаты точки полигона вне допустимого диапазона")
+            clean_poly.append([round(plat, 6), round(plon, 6)])
+        lat = round(sum(p[0] for p in clean_poly) / len(clean_poly), 6)
+        lon = round(sum(p[1] for p in clean_poly) / len(clean_poly), 6)
+        radius = float(body.get("radius_m") or old.get("radius_m") or 1035)
+        cfg["zone"].update(center=[lat, lon], radius_m=round(radius), polygon=clean_poly, mode="polygon")
+        cfg["region"]["zone_a"].update(center=[lat, lon], radius_m=round(radius), polygon=clean_poly, mode="polygon", source="manual")
+    else:
+        try:
+            lat, lon = (float(x) for x in body["center"])
+            radius = float(body["radius_m"])
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(400, "нужны центр [широта, долгота] и радиус в метрах")
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180) or not (50 <= radius <= 50_000):
+            raise HTTPException(400, "центр или радиус вне допустимых значений (радиус 50 м – 50 км)")
+        cfg["zone"].update(center=[round(lat, 6), round(lon, 6)], radius_m=round(radius), polygon=None, mode="circle")
+        cfg["region"]["zone_a"].update(center=[round(lat, 6), round(lon, 6)], radius_m=round(radius), mode="circle", source="manual")
+    settings.sync_zone_fields(cfg, prefer="region")
     settings.save(cfg)
     con = db.connect()
     try:
@@ -743,11 +1098,12 @@ def _reclassify(cfg):
     con = db.connect()
     try:
         updates = []
+        reg = cfg.get("region")
         for r in con.execute("SELECT * FROM listings").fetchall():
             item = dict(r)
             item["flags"] = {}
-            item["zone"] = geo.classify(item, cfg["zone"])
-            reasons = rules.evaluate(item, cfg["filters"])
+            item["zone"] = geo.classify(item, cfg["zone"], region=reg)
+            reasons = rules.evaluate(item, cfg["filters"], region=reg)
             updates.append((item["zone"], "; ".join(reasons) or None, json.dumps(item["flags"], ensure_ascii=False),
                             item["source"], item["source_id"]))
         con.executemany("UPDATE listings SET zone=?, excluded=?, flags=? WHERE source=? AND source_id=?", updates)

@@ -26,13 +26,29 @@ _FLAT_NO = re.compile(r"\bкв(?:артир[аы])?\.?\s*№?\s*(\d{1,4})\b", re
 _BLOCK_NO = re.compile(r"\b(?:корпус[ае]?|корп\.)\s*№?\s*(\d{1,3})\b", re.I)
 
 COLS = ("source, source_id, object_id, rooms, area, floor, floors, lat, lon, price, is_new_building, build_year, "
-        "description, cluster_key, address, first_seen")
+        "description, cluster_key, address, first_seen, property_type, plot_area")
+
+
+def _pt(r):
+    try:
+        return (r["property_type"] or "flat").lower()
+    except (KeyError, IndexError):
+        return "flat"
+
+
+def _plot(r):
+    try:
+        return r["plot_area"]
+    except (KeyError, IndexError):
+        return None
 
 
 def _num(rx, text):
     m = rx.search(text or "")
     return m.group(1) if m else None
 
+
+from functools import lru_cache
 
 _ADDR_JUNK = re.compile(
     r"россия|республика крым|крым республика|респ\.? крым|муниципальный округ ялта|городской округ ялта|г\.\s*о\.\s*ялта"
@@ -42,9 +58,17 @@ _ADDR_TYPES = re.compile(
 _ADDR = re.compile(r"([а-я][а-я\-\. ]{2,}?)[\s,]+(\d+[а-я]?)\b")
 
 
-def address_key(address):
+@lru_cache(maxsize=64)
+def _junk_regex(terms_tuple):
+    parts = [re.escape(t.strip().lower()).replace(r"\ ", r"\s+") for t in terms_tuple if t and t.strip()]
+    parts.extend([r"россия", r"г\.\s*о\.", r"\bг\."])
+    return re.compile("|".join(dict.fromkeys(parts)), re.I)
+
+
+def address_key(address, strip_terms=None):
     """«Крым Республика, Ялта г., Киевская ул., д.9» и «ул. Киевская, 9» → «киевская|9»."""
-    a = _ADDR_TYPES.sub(" ", _ADDR_JUNK.sub(" ", rules.norm(address)))
+    junk_rx = _junk_regex(tuple(strip_terms)) if strip_terms else _ADDR_JUNK
+    a = _ADDR_TYPES.sub(" ", junk_rx.sub(" ", rules.norm(address)))
     m = _ADDR.search(a)
     if not m:
         return None
@@ -80,6 +104,8 @@ def _same_house(a, b):
 def near_object(a, b, location=True):
     """Мягкое совпадение (см. NEAR_*): одна квартира вторичного жилья на разных сайтах, которые расходятся
     в площади или в этажности дома — но не в том и другом сразу."""
+    if _pt(a) != "flat" or _pt(b) != "flat":
+        return False
     if a["source"] == b["source"] or _new(a) or _new(b):
         return False
     if a["rooms"] is None or a["rooms"] != b["rooms"] or not a["area"] or not b["area"]:
@@ -96,10 +122,44 @@ def near_object(a, b, location=True):
     return abs(a["area"] - b["area"]) <= EXACT_AREA_DIFF
 
 
+def _same_nonflat(a, b, location=True):
+    pt = _pt(a)
+    if pt != _pt(b) or pt == "flat":
+        return False
+    if location:
+        if a["lat"] is not None and b["lat"] is not None:
+            if haversine_m(a["lat"], a["lon"], b["lat"], b["lon"]) > MAX_DISTANCE:
+                return False
+        else:
+            ka = address_key(a["address"])
+            if not ka or ka != address_key(b["address"]):
+                return False
+    if a["price"] and b["price"] and abs(a["price"] - b["price"]) / max(a["price"], b["price"]) > MAX_PRICE_DIFF:
+        return False
+    if pt == "land":
+        pa, pb = _plot(a), _plot(b)
+        if not pa or not pb:
+            return False
+        return abs(pa - pb) <= max(0.5, 0.05 * max(pa, pb))
+    # house / townhouse / dacha
+    if not a["area"] or not b["area"]:
+        return False
+    if abs(a["area"] - b["area"]) > max(3.0, 0.05 * max(a["area"], b["area"])):
+        return False
+    pa, pb = _plot(a), _plot(b)
+    if pa and pb and abs(pa - pb) > max(0.5, 0.10 * max(pa, pb)):
+        return False
+    return True
+
+
 def compatible(a, b):
     """Могут ли два объявления одного будущего объекта быть одной квартирой — проверка «каждый с каждым» при
     слиянии объектов. Для вторичного жилья этажность дома не сравнивается (сайты в ней расходятся чаще, чем
     в чём-либо ещё), а площадь — с мягким допуском; в новостройках — те же строгие правила, что и для пары."""
+    if _pt(a) != _pt(b):
+        return False
+    if _pt(a) != "flat":
+        return _same_nonflat(a, b, location=False)
     if _new(a) or _new(b):
         return same_object(a, b, location=False)
     if a["rooms"] is None or a["rooms"] != b["rooms"] or not a["area"] or not b["area"]:
@@ -118,6 +178,10 @@ def same_object(a, b, location=True):
 
 def strict_object(a, b, location=True):
     """Строгое совпадение: те же комнаты, этаж и этажность, площадь ±1 м², адрес в пределах 150 м, цена ±10%."""
+    if _pt(a) != _pt(b):
+        return False
+    if _pt(a) != "flat":
+        return _same_nonflat(a, b, location=location)
     if a["rooms"] is None or a["rooms"] != b["rooms"] or not a["area"] or not b["area"]:
         return False
     if abs(a["area"] - b["area"]) > MAX_AREA_DIFF:
@@ -228,22 +292,37 @@ def _compute_auto_groups(rows, presorted=False):
     """Чистая автоматическая дедупликация в памяти без учёта ручных объединений."""
     work = list(rows) if presorted else sorted(rows, key=_row_sort_key)
     work = [dict(r, object_id=None) for r in work]
-    by_rf = {}       # (rooms, floor) → список уже обработанных объявлений
+    by_rf = {}       # (rooms, floor) → список уже обработанных квартир
+    by_pt = {}       # property_type → список уже обработанных не-квартир
     by_ycluster = {} # cluster_key Яндекса → список уже обработанных объявлений Яндекса
     groups = {}      # object_id → список объявлений группы
     for me in work:
         seen_other = set()
         cand_rows = []
-        if me["rooms"] is not None and me["floor"]:
-            lat, lon = me["lat"], me["lon"]
-            for o in by_rf.get((me["rooms"], me["floor"]), ()):
-                if lat is None or o["lat"] is None or (
-                    lat - _DEG <= o["lat"] <= lat + _DEG and lon - _DEG * 1.4 <= o["lon"] <= lon + _DEG * 1.4
-                ):
-                    k = (o["source"], o["source_id"])
-                    if k not in seen_other:
-                        seen_other.add(k)
-                        cand_rows.append(o)
+        pt_me = _pt(me)
+        lat, lon = me["lat"], me["lon"]
+        if pt_me == "flat":
+            if me["rooms"] is not None and me["floor"]:
+                for o in by_rf.get((me["rooms"], me["floor"]), ()):
+                    if lat is None or o["lat"] is None or (
+                        lat - _DEG <= o["lat"] <= lat + _DEG and lon - _DEG * 1.4 <= o["lon"] <= lon + _DEG * 1.4
+                    ):
+                        k = (o["source"], o["source_id"])
+                        if k not in seen_other:
+                            seen_other.add(k)
+                            cand_rows.append(o)
+        else:
+            ka_me = address_key(me["address"]) if (lat is None or lon is None) else None
+            for o in by_pt.get(pt_me, ()):
+                if lat is not None and o["lat"] is not None:
+                    if not (lat - _DEG <= o["lat"] <= lat + _DEG and lon - _DEG * 1.4 <= o["lon"] <= lon + _DEG * 1.4):
+                        continue
+                elif ka_me and address_key(o["address"]) != ka_me:
+                    continue
+                k = (o["source"], o["source_id"])
+                if k not in seen_other:
+                    seen_other.add(k)
+                    cand_rows.append(o)
         if me["source"] == "yandex" and me["cluster_key"]:
             for o in by_ycluster.get(me["cluster_key"], ()):
                 k = (o["source"], o["source_id"])
@@ -272,17 +351,30 @@ def _compute_auto_groups(rows, presorted=False):
         for m in group:
             m["object_id"] = oid
         groups[oid] = group
-        if me["rooms"] is not None and me["floor"]:
-            by_rf.setdefault((me["rooms"], me["floor"]), []).append(me)
+        if pt_me == "flat":
+            if me["rooms"] is not None and me["floor"]:
+                by_rf.setdefault((me["rooms"], me["floor"]), []).append(me)
+        else:
+            by_pt.setdefault(pt_me, []).append(me)
         if me["source"] == "yandex" and me["cluster_key"]:
             by_ycluster.setdefault(me["cluster_key"], []).append(me)
     auto_by_key = {(r["source"], str(r["source_id"])): r["object_id"] for r in work}
     return work, groups, auto_by_key
 
 
+def _fetch_by_pt(con, pt_set):
+    if not pt_set:
+        return [], True
+    out = []
+    pts = sorted(pt_set)
+    ph = ",".join("?" * len(pts))
+    out.extend(dict(r) for r in con.execute(f"SELECT {COLS} FROM listings WHERE property_type IN ({ph}) ORDER BY first_seen, source, source_id", pts))
+    return out, True
+
+
 def auto_group_map(con=None, rows=None, target_keys=None):
     """Карта исходных авто-групп {(source, source_id): auto_oid} без учёта manual_merges.
-    Если передан target_keys, пересчитывает только (rooms, floor)-кластеры этих объявлений."""
+    Если передан target_keys, пересчитывает только (rooms, floor)-кластеры квартир и property_type-кластеры не-квартир."""
     if target_keys is not None:
         tkeys = {(s, str(i)) for s, i in target_keys}
         if not tkeys:
@@ -291,22 +383,43 @@ def auto_group_map(con=None, rows=None, target_keys=None):
             rf_set = {
                 (r["rooms"], r["floor"])
                 for r in rows
-                if (r["source"], str(r["source_id"])) in tkeys and r["rooms"] is not None and r["floor"]
+                if (r["source"], str(r["source_id"])) in tkeys and _pt(r) == "flat" and r["rooms"] is not None and r["floor"]
             }
-            if rf_set:
-                sub = [r for r in rows if (r["rooms"], r["floor"]) in rf_set]
+            pt_set = {
+                _pt(r)
+                for r in rows
+                if (r["source"], str(r["source_id"])) in tkeys and _pt(r) != "flat"
+            }
+            sub = []
+            seen_sub = set()
+            if rf_set or pt_set:
+                for r in rows:
+                    pt_r = _pt(r)
+                    if (pt_r == "flat" and (r["rooms"], r["floor"]) in rf_set) or (pt_r != "flat" and pt_r in pt_set):
+                        k = (r["source"], str(r["source_id"]))
+                        if k not in seen_sub:
+                            seen_sub.add(k)
+                            sub.append(r)
                 _, _, auto_by_key = _compute_auto_groups(sub, presorted=False)
             else:
                 auto_by_key = {}
             return {k: auto_by_key.get(k, f"{k[0]}:{k[1]}") for k in tkeys}
         rf_set = set()
+        pt_set = set()
         for chunk in _chunked(tkeys):
             cond = " OR ".join("(source=? AND source_id=?)" for _ in chunk)
             args = [x for pair in chunk for x in pair]
-            for r in con.execute(f"SELECT rooms, floor FROM listings WHERE {cond}", args):
-                if r["rooms"] is not None and r["floor"]:
-                    rf_set.add((r["rooms"], r["floor"]))
-        sub, presorted = _fetch_by_rf(con, rf_set)
+            for r in con.execute(f"SELECT rooms, floor, property_type FROM listings WHERE {cond}", args):
+                pt_r = (r["property_type"] or "flat").lower()
+                if pt_r == "flat":
+                    if r["rooms"] is not None and r["floor"]:
+                        rf_set.add((r["rooms"], r["floor"]))
+                else:
+                    pt_set.add(pt_r)
+        sub_rf, presorted_rf = _fetch_by_rf(con, rf_set)
+        sub_pt, _ = _fetch_by_pt(con, pt_set)
+        sub = sub_rf + sub_pt
+        presorted = (not sub_pt and presorted_rf) or (not sub_rf)
         auto_by_key = _compute_auto_groups(sub, presorted=presorted)[2] if sub else {}
         return {k: auto_by_key.get(k, f"{k[0]}:{k[1]}") for k in tkeys}
 
