@@ -11,10 +11,46 @@ const KIND = {
 };
 const isDark = () => document.documentElement.dataset.theme === "dark" ||
   (!document.documentElement.dataset.theme && matchMedia("(prefers-color-scheme: dark)").matches);
-// Категориальная палитра (порядок слотов фиксирован, проверена на различимость при нарушениях цветового зрения)
-const SERIES = () => isDark() ? ["#3987e5", "#d95926", "#199e70", "#c98500"] : ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"];
+// Категориальная палитра (12 различимых цветов; первые 3 сохраняют привычные цвета графиков событий)
+const SERIES = () => isDark()
+  ? ["#3987e5", "#d95926", "#199e70", "#c98500", "#a855f7", "#06b6d4", "#ec4899", "#84cc16", "#f97316", "#6366f1", "#14b8a6", "#eab308"]
+  : ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#7c3aed", "#0891b2", "#db2777", "#65a30d", "#ea580c", "#4f46e5", "#0d9488", "#ca8a04"];
+const ALL_LINE_COLOR = () => isDark() ? "#f1f5f9" : "#111827";
 const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 const charts = {};
+
+const GROUP_META = {
+  "flat:0": { label: "Студии", short: "Студии", order: 0 },
+  "flat:1": { label: "1-комнатные", short: "1-комн.", order: 1 },
+  "flat:2": { label: "2-комнатные", short: "2-комн.", order: 2 },
+  "flat:3": { label: "3-комнатные", short: "3-комн.", order: 3 },
+  "flat:4": { label: "4-комнатные", short: "4-комн.", order: 4 },
+  "flat:5+": { label: "5+ комнатные", short: "5+ комн.", order: 5 },
+  "flat:other": { label: "Квартиры (без комн.)", short: "Квартиры", order: 6 },
+  "house": { label: "Дома", short: "Дома", order: 10 },
+  "townhouse": { label: "Таунхаусы", short: "Таунхаусы", order: 11 },
+  "dacha": { label: "Дачи", short: "Дачи", order: 12 },
+  "land": { label: "Участки", short: "Участки", order: 13 },
+  "other": { label: "Прочее", short: "Прочее", order: 20 },
+};
+function objGroupKey(o) {
+  const pt = String((o && o.property_type) || "flat").trim().toLowerCase();
+  if (pt === "flat") {
+    const r = o && o.rooms;
+    if (r == null || r === "") return "flat:other";
+    const rn = +r;
+    if (rn === 0) return "flat:0";
+    if (rn >= 1 && rn <= 4) return `flat:${rn}`;
+    if (rn >= 5) return "flat:5+";
+    return "flat:other";
+  }
+  return ["house", "townhouse", "dacha", "land"].includes(pt) ? pt : "other";
+}
+function groupLabel(gk, short = false) {
+  const m = GROUP_META[gk];
+  if (m) return short ? m.short : m.label;
+  return gk;
+}
 
 function chartBase() {
   return {
@@ -60,9 +96,21 @@ function lineChart(id, labels, series, yFmt, xs = null) {
   }
   charts[id] = new Chart(el, {
     type: "line",
-    data: { labels: xs ? undefined : labels, datasets: series.map((s, i) => ({ label: s.label,
-      data: xs ? s.data.map((y, k) => ({ x: xs[k], y })) : s.data, borderColor: s.color || colors[i], backgroundColor: s.color || colors[i],
-      borderWidth: 2, pointRadius: labels.length < 12 ? 3 : 0, pointHoverRadius: 5, tension: .25, spanGaps: true, ...(s.ds || {}) })) },
+    data: { labels: xs ? undefined : labels, datasets: series.map((s, i) => {
+      const col = s.color || colors[i % colors.length];
+      return {
+        label: s.label,
+        data: xs ? s.data.map((y, k) => ({ x: xs[k], y })) : s.data,
+        borderColor: col,
+        backgroundColor: col,
+        borderWidth: 2,
+        pointRadius: labels.length < 12 ? 3 : 0,
+        pointHoverRadius: 5,
+        tension: .25,
+        spanGaps: true,
+        ...(s.ds || {}),
+      };
+    }) },
     options: opt,
   });
 }
@@ -132,16 +180,16 @@ const signed = (v, d = 1) => v == null ? "" : `${v > 0 ? "+" : v < 0 ? "−" : "
 // Период, за который графики показывают проверки рынка (число дней или «всё время»)
 const DASH_PERIODS = [["3", "3 дня"], ["7", "Неделя"], ["30", "Месяц"], ["182", "Полгода"], ["365", "Год"], ["all", "Всё время"]];
 let DASH_PERIOD = store.get("rw.dashPeriod", "all"), DASH_S = [], DASH_D = null;
-// Только внутри круга (зона A): все блоки пересчитываются по квартирам в круге
+// Только внутри зоны A: все блоки пересчитываются по объектам в зоне A
 let DASH_ZONE = store.get("rw.dashZone", "0") === "1";
-// Скрытые квартиры (👎) не попадают в списки квартир дашборда — «Подешевели» и «Самые выгодные».
-// Медианы и графики рынка считаются по всем: рынок от того, что квартира вам не понравилась, не меняется
+// Скрытые объекты (👎) не попадают в списки дашборда — «Подешевели» и «Самые выгодные».
+// Медианы и графики рынка считаются по всем: рынок от того, что объект вам не понравился, не меняется
 let DASH_NODIS = store.get("rw.dashNoDis", "1") === "1";
 // Движение рынка: по умолчанию столбик — день (неделя, месяц на длинном периоде), по кнопке — проверка
 let DASH_EV_SCANS = store.get("rw.dashEvScans", "0") === "1";
 
-// Динамические подписи текущего региона и зон (для Ялты, Симферополя, Твери и любого города OSM)
-const regShort = () => (SETTINGS && SETTINGS.region && SETTINGS.region.short_name) || "Ялта";
+// Динамические подписи текущего региона и зон (для любого города/территории)
+const regShort = () => (SETTINGS && SETTINGS.region && SETTINGS.region.short_name) || "Город";
 const regIn = () => (SETTINGS && SETTINGS.region && SETTINGS.region.in_name) || regShort();
 const zoneAShort = () => (ZONE_SHORT && ZONE_SHORT.A) || "Зона A";
 const zoneBShort = () => (ZONE_SHORT && ZONE_SHORT.B) || regShort();
@@ -149,32 +197,32 @@ const onlyFlats = () => { const pts = (SETTINGS && SETTINGS.filters && SETTINGS.
 
 // Что показывает каждый блок и как его читать (подсказка на заголовке блока)
 const DASH_TIP = {
-  rooms: z => `Как меняется типичная цена квартиры ${z ? `в зоне A (${zoneAShort()})` : `в ${regIn()} (зоны A и B)`}.
-Каждая точка — одна проверка рынка после сбора. Линия — медиана: половина подходящих квартир дешевле, половина дороже; отдельно для 1-, 2-, 3-комнатных и для всех вместе.
-Рост линии — квартиры дорожают. Резкий скачок одной точки обычно значит, что в выборку пришло или из неё ушло несколько дорогих или дешёвых квартир, — смотрите на общий наклон, а не на отдельную точку.`,
-  ppm: z => z ? `Медианная цена квадратного метра в зоне A (${zoneAShort()}): для всех квартир и отдельно по комнатности.
-Цена м² сравнивает квартиры разной площади честнее, чем цена целиком. Обычно у малогабаритных квартир м² дороже.`
-    : `Медианная цена квадратного метра: по всему городу ${regShort()} (A+B), в зоне A (${zoneAShort()}) и в остальном городе (B).
-Расстояние между линиями A и B — надбавка за расположение в зоне A. Цена м² сравнивает квартиры разной площади честнее, чем цена целиком.`,
+  rooms: z => `Как меняется типичная цена объекта ${z ? `в зоне A (${zoneAShort()})` : `в ${regIn()} (зоны A и B)`}.
+Каждая точка — одна проверка рынка после сбора. Тонкие линии — медиана по каждому найденному типу и комнатности. Выделенная толстая линия «Все» — общая медиана по всем подходящим объектам.
+Рост линии — недвижимость дорожает. Резкий скачок одной точки обычно значит, что в выборку пришло или из неё ушло несколько дорогих или дешёвых объектов, — смотрите на общий наклон, а не на отдельную точку.`,
+  ppm: z => z ? `Медианная цена квадратного метра в зоне A (${zoneAShort()}): для всех объектов с площадью и отдельно по найденным типам/комнатностям (участки в ₽/сот. сюда не входят).
+Цена м² сравнивает объекты разной площади честнее, чем цена целиком.`
+    : `Медианная цена квадратного метра: по всей территории ${regShort()} (A+B), в зоне A (${zoneAShort()}) и в зоне B (${zoneBShort()}).
+Расстояние между линиями A и B — надбавка за расположение в зоне A. Цена м² сравнивает объекты разной площади честнее, чем цена целиком.`,
   events: z => `Что произошло на рынке ${z ? "в зоне A " : ""}между соседними проверками:
 • новые — появились новые объявления;
 • снятые — сайт подтвердил, что объявление снято (статус на странице или страница удалена);
 • смена цены — продавец изменил цену (чаще снижает).
-Много новых — предложение растёт; много снятых — квартиры продаются или уходят с рынка; много смен цены — продавцы торгуются. Первичная загрузка сайта не считается.
+Много новых — предложение растёт; много снятых — объекты продаются или уходят с рынка; много смен цены — продавцы торгуются. Первичная загрузка сайта не считается.
 Столбик — день целиком (на длинном периоде — неделя или месяц): все проверки за него сложены, и пустые дни видно как пустые. Кнопка «по проверкам» разбирает их обратно по сборам.`,
-  count: z => z ? `Сколько подходящих квартир в продаже в зоне A (${zoneAShort()}) в момент каждой проверки: всего и по комнатности.
-Дубли с разных сайтов считаются одной квартирой. Падение — предложение сокращается, рост — новых больше, чем уходит.`
-    : `Сколько подходящих квартир в продаже в момент каждой проверки: по всему городу ${regShort()} (A+B) и в зоне A (${zoneAShort()}).
-Дубли с разных сайтов считаются одной квартирой. Падение — предложение сокращается (квартиры продаются), рост — новых больше, чем уходит.`,
-  drops: z => `Квартиры ${z ? "в зоне A " : ""}, которые сильнее всего подешевели за выбранный период графиков (если объявление появилось позже начала периода — с момента появления).
-Снижение цены — признак продавца, готового торговаться: здесь стоит звонить первыми. «на рынке» — сколько дней квартира в базе. Клик — карточка в подборке.`,
-  slice: z => `Текущие медианы по подходящим квартирам ${z ? `в зоне A (${zoneAShort()})` : `в ${regIn()} (A+B)`} для каждой комнатности: сколько квартир в продаже, типичная цена, цена м² и площадь.${z ? "" : `\nПоследние две колонки — цена м² в зоне A (${zoneAShort()}) и в зоне B (${zoneBShort()}) для этой комнатности.`}
-Строка «Все» — по всем комнатностям вместе.`,
+  count: z => z ? `Сколько подходящих объектов в продаже в зоне A (${zoneAShort()}) в момент каждой проверки: всего (жирная линия) и по найденным типам/комнатностям.
+Дубли с разных сайтов считаются одним объектом. Падение — предложение сокращается, рост — новых больше, чем уходит.`
+    : `Сколько подходящих объектов в продаже в момент каждой проверки: по всей территории ${regShort()} (A+B) и в зоне A (${zoneAShort()}).
+Дубли с разных сайтов считаются одним объектом. Падение — предложение сокращается (объекты продаются), рост — новых больше, чем уходит.`,
+  drops: z => `Объекты ${z ? "в зоне A " : ""}, которые сильнее всего подешевели за выбранный период графиков (если объявление появилось позже начала периода — с момента появления).
+Снижение цены — признак продавца, готового торговаться: здесь стоит звонить первыми. «на рынке» — сколько дней объект в базе. Клик — карточка в подборке.`,
+  slice: z => `Текущие медианы по подходящим объектам ${z ? `в зоне A (${zoneAShort()})` : `в ${regIn()} (A+B)`} для каждого найденного типа и комнатности: сколько объектов в продаже, типичная цена, цена за м² (для участков — за сотку) и площадь.${z ? "" : `\nПоследние две колонки — медиана ₽/м² (или ₽/сот. для участков) в зоне A (${zoneAShort()}) и в зоне B (${zoneBShort()}).`}
+Строка «Все» — по всем объектам вместе.`,
   sources: z => `Сколько объявлений собрано с каждого сайта${z ? " в зоне A" : ""}: активных, подходящих под параметры поиска, сколько объектов ${z ? "в зоне A" : `в ${regIn()}`} есть на этом сайте, сколько снято за всё время, и как прошёл последний сбор.
-Одна квартира может быть на нескольких сайтах, поэтому сумма по сайтам больше числа объектов.`,
-  deals: z => `Квартиры ${z ? "в зоне A " : ""}с ценой м² ниже медианы для такой же комнатности в той же зоне (сравнение минимум с тремя похожими).
-«к рынку» — на сколько процентов дешевле. Сильно дешевле рынка бывает из-за состояния, этажа, вида или ошибки в объявлении — проверьте карточку. Клик — карточка в подборке.`,
-  likes: z => `Квартиры, отмеченные ♥${z ? " (только в зоне A)" : ""}: сколько ещё в продаже и сколько снято, как изменилась цена с момента появления в базе и насколько цена м² отличается от рынка той же комнатности и зоны.`,
+Один объект может быть на нескольких сайтах, поэтому сумма по сайтам больше числа объектов.`,
+  deals: z => `Объекты ${z ? "в зоне A " : ""}с ценой м² (для участков — ценой сотки) ниже медианы для такого же типа (и комнатности для квартир) в той же зоне — сравнение минимум с тремя похожими.
+«к рынку» — на сколько процентов дешевле. Сильно дешевле рынка бывает из-за состояния, этажа, расположения или ошибки в объявлении — проверьте карточку. Клик — карточка в подборке.`,
+  likes: z => `Объекты, отмеченные ♥${z ? " (только в зоне A)" : ""}: сколько ещё в продаже и сколько снято, как изменилась цена с момента появления в базе и насколько цена м² (или сотки для участков) отличается от рынка того же типа и зоны.`,
 };
 
 const dcHead = (title, meta, tip, tbl, extra = "") => `<div class="dc-head" title="${esc(tip)}"><h3>${title}<i class="info" aria-hidden="true">i</i></h3>
@@ -182,10 +230,30 @@ const dcHead = (title, meta, tip, tbl, extra = "") => `<div class="dc-head" titl
 const chartCard = (id, cls, title, meta, tip, extra = "") => `<div class="panel dash-card ${cls}">${dcHead(title, meta, tip, id, extra)}
   <div class="chart-box"><canvas id="${id}"></canvas></div><div class="chart-tbl hidden" id="${id}-tbl"></div></div>`;
 
-// Срез снимка рынка в текущем режиме: вся Ялта (A+B) или только круг (A)
-const part = s => DASH_ZONE ? (s && s.a) || {} : { all: s && s.city, rooms: s && s.rooms, sources: s && s.sources, multi: s && s.multi };
+// Срез снимка рынка в текущем режиме: территория (A+B) или только зона A
+const part = s => DASH_ZONE ? (s && s.a) || {} : { all: s && s.city, rooms: s && s.rooms, groups: s && s.groups, sources: s && s.sources, multi: s && s.multi };
 const partAll = s => part(s).all || {};
 const partRooms = (s, n) => (part(s).rooms || {})[n] || {};
+function partGroups(s) {
+  const p = part(s);
+  if (p.groups && typeof p.groups === "object" && Object.keys(p.groups).length) return p.groups;
+  const out = {};
+  const rm = p.rooms || {};
+  for (const k of Object.keys(rm)) {
+    if (rm[k] && rm[k].count) out[`flat:${k}`] = rm[k];
+  }
+  return out;
+}
+function activeGroupKeys(S, last) {
+  const set = new Set();
+  for (const s of [...(S || []), last].filter(Boolean)) {
+    const g = partGroups(s);
+    for (const [k, v] of Object.entries(g)) {
+      if (v && v.count > 0) set.add(k);
+    }
+  }
+  return [...set].sort((a, b) => ((GROUP_META[a]?.order ?? 99) - (GROUP_META[b]?.order ?? 99)) || a.localeCompare(b));
+}
 const partEvents = s => (DASH_ZONE ? s.events_a : s.events) || {};
 
 async function renderDashboard() {
@@ -198,7 +266,11 @@ async function renderDashboard() {
 // Первый запуск: в базе нет ни одного объявления — вместо пустого дашборда краткая инструкция
 function startScreen(el) {
   const f = (SETTINGS && SETTINGS.filters) || {};
-  const what = [(f.rooms || []).length ? `${f.rooms.join(", ")}-комнатные` : "любые квартиры",
+  const pts = Array.isArray(f.property_types) && f.property_types.length ? f.property_types : ["flat"];
+  const ptDesc = pts.length === 1 && pts[0] === "flat"
+    ? ((f.rooms || []).length ? `${f.rooms.join(", ")}-комнатные` : "любые квартиры")
+    : pts.map(p => (PROP_TYPES[p]?.label || p).toLowerCase()).join(", ");
+  const what = [ptDesc,
                 f.price_min || f.price_max ? `${mln(f.price_min)}–${mln(f.price_max)} млн ₽` : "любая цена",
                 f.area_min ? `от ${f.area_min} м²` : null].filter(Boolean).join(", ");
   el.innerHTML = `
@@ -208,14 +280,14 @@ function startScreen(el) {
         <div>
           <h2>С чего начать</h2>
           <p>RealtyWatch следит за ${onlyFlats() ? "квартирами" : "недвижимостью"} в ${esc(regIn())} на ЦИАН, Авито и Яндекс Недвижимости: собирает объявления,
-            сводит одну и ту же квартиру с разных сайтов в один объект, хранит историю цен и показывает, что изменилось
+            сводит один и тот же объект с разных сайтов в единую карточку, хранит историю цен и показывает, что изменилось
             с прошлой проверки. База пока пуста — вот три шага до первых цифр.</p>
         </div>
       </div>
       <ol class="start-steps">
         <li class="panel"><span class="n">1</span>
           <h3>Проверьте, что ищем</h3>
-          <p>Комнаты, цена, площадь, ремонт и границы зон A/B/C на карте — в настройках.
+          <p>Типы, комнаты, цена, площадь, ремонт и границы зон A/B/C на карте — в настройках.
             Сейчас: <b>${esc(what)}</b>.</p>
           <button class="btn-sec" data-go="settings">Открыть настройки</button></li>
         <li class="panel"><span class="n">2</span>
@@ -234,7 +306,7 @@ function startScreen(el) {
         <ul>
           <li><b>Автообновление</b> слева повторяет сбор по таймеру — даже когда окно свёрнуто в трей.</li>
           <li><b>Графики</b> этого экрана строятся по проверкам: после первого сбора появятся цифры, после второго — линии.</li>
-          <li><b>♥ Избранное</b>: отметьте квартиру в подборке — её цена и динамика будут здесь, на виду.</li>
+          <li><b>♥ Избранное</b>: отметьте объект в подборке — его цена и динамика будут здесь, на виду.</li>
           <li><b>Зона A</b> на карте — ваш район (круг или полигон): по ней считается отдельный срез рынка.</li>
           <li><b>Вся база</b> лежит в папке программы; в настройках есть экспорт и импорт одним файлом.</li>
         </ul>
@@ -261,14 +333,30 @@ function paintDashboard() {
       <td class="last-run"><span class="st-badge ${r.status || ""}" title="${esc(STATE_TIP[r.status] || "")}">${STATE[r.status] || r.status || "—"}</span><small>${r.finished ? tsLabel(r.finished) : ""}</small></td></tr>`;
   }).join("");
   const rz = (z, k) => (last && last.zones && last.zones[z]) ? last.zones[z][k] : null;
-  const rr = (n, k) => partRooms(last, n)[k];
+  const lastGroups = partGroups(last);
+  const gKeys = activeGroupKeys(S, last);
+  const onlyFlatGroups = gKeys.length > 0 && gKeys.every(k => k.startsWith("flat:"));
+  const chRoomsTitle = (onlyFlats() && onlyFlatGroups) || (onlyFlatGroups && gKeys.length <= 3)
+    ? "Медианная цена по комнатности"
+    : "Медианная цена по типам и комнатам";
+  const sliceRows = gKeys.length ? gKeys.map(gk => {
+    const g = lastGroups[gk] || {};
+    const isLand = gk === "land";
+    const ppmVal = isLand ? (g.median_pps != null ? `${fmt(g.median_pps)} ₽/сот.` : "—") : fmt(g.median_ppm);
+    const sizeVal = isLand ? (g.median_plot_area != null ? `${fmtSot(g.median_plot_area)} сот.` : "—") : (g.median_area ?? "—");
+    const zaVal = isLand ? (groupZoneMetric(gk, "A") != null ? `${fmt(groupZoneMetric(gk, "A"))} ₽/сот.` : "—") : fmt(groupZoneMetric(gk, "A"));
+    const zbVal = isLand ? (groupZoneMetric(gk, "B") != null ? `${fmt(groupZoneMetric(gk, "B"))} ₽/сот.` : "—") : fmt(groupZoneMetric(gk, "B"));
+    return `<tr><td>${esc(groupLabel(gk, false))}</td><td class="num">${g.count ?? 0}</td><td class="num">${mln(g.median_price)}</td>
+      <td class="num">${ppmVal}</td><td class="num">${sizeVal}</td>
+      ${Z ? "" : `<td class="num">${zaVal}</td><td class="num">${zbVal}</td>`}</tr>`;
+  }).join("") : `<tr><td colspan="${Z ? 5 : 7}" class="meta">Пока нет данных</td></tr>`;
   const scope = Z ? `только зона A (${zoneAShort()})` : `${regShort()} (зоны A+B)`;
   el.innerHTML = `
     <div class="dash-grid">
       <div class="kpis wide">
-        ${kpi(cur.count ?? "—", `объектов ${where}`, `Квартир ${Z ? "в зоне A" : "в зонах A и B"}, подходящих под параметры поиска (дубли с разных сайтов объединены). Изменение — к предыдущей проверке`, delta(cur.count, pcur.count))}
-        ${kpi(mln(cur.median_price), "медиана цены, млн ₽", "Медианная цена: половина квартир дешевле, половина дороже. Изменение — к предыдущей проверке", delta(cur.median_price, pcur.median_price))}
-        ${kpi(fmt(cur.median_ppm), "медиана, ₽/м²", "Медианная цена квадратного метра общей площади. Изменение — к предыдущей проверке", delta(cur.median_ppm, pcur.median_ppm), "gold")}
+        ${kpi(cur.count ?? "—", `объектов ${where}`, `Объектов ${Z ? "в зоне A" : "в зонах A и B"}, подходящих под параметры поиска (дубли с разных сайтов объединены). Изменение — к предыдущей проверке`, delta(cur.count, pcur.count))}
+        ${kpi(mln(cur.median_price), "медиана цены, млн ₽", "Медианная цена: половина объектов дешевле, половина дороже. Изменение — к предыдущей проверке", delta(cur.median_price, pcur.median_price))}
+        ${kpi(fmt(cur.median_ppm), "медиана, ₽/м²", "Медианная цена квадратного метра общей площади (без участков). Изменение — к предыдущей проверке", delta(cur.median_ppm, pcur.median_ppm), "gold")}
         ${kpi(`+${e24.new}`, "новых за сутки", `Новых объявлений ${Z ? "в зоне A " : ""}за последние 24 часа (за 7 дней: ${e7.new}). Первичная загрузка сайта не считается`)}
         ${kpi(e7.removed, "снято за неделю", `Объявлений ${Z ? "в зоне A " : ""}, снятых с продажи за 7 дней (снятие подтверждено на странице объявления: статус «снято/закрыто» или страница не найдена)`)}
         ${kpi(`↓${e7.price_down} ↑${e7.price_up}`, "цены за неделю", `Сколько объявлений ${Z ? "в зоне A " : ""}подешевело (↓) и подорожало (↑) за 7 дней`)}
@@ -279,26 +367,24 @@ function paintDashboard() {
         <span class="lbl" title="Какой отрезок истории показывают графики, их таблицы и блок «Подешевели». Показатели вверху и таблицы ниже — всегда на текущий момент">Период графиков</span>
         <div class="seg small">${DASH_PERIODS.map(([v, l]) => `<label><input type="radio" name="dashPeriod" value="${v}" ${v === DASH_PERIOD ? "checked" : ""}><span>${l}</span></label>`).join("")}</div>
         <span class="meta" id="dashPeriodNote"></span>
-        <label class="zone-only ${Z ? "on" : ""}" title="Пересчитать весь дашборд только по квартирам внутри зоны A. Выключено — весь город ${esc(regShort())} (зоны A и B)">
+        <label class="zone-only ${Z ? "on" : ""}" title="Пересчитать весь дашборд только по объектам внутри зоны A. Выключено — вся территория ${esc(regShort())} (зоны A и B)">
           <input type="checkbox" id="dashZone" ${Z ? "checked" : ""}><span class="sw-mini"></span><span>Только зона A</span></label>
-        <label class="zone-only ${DASH_NODIS ? "on" : ""}" title="Не показывать в списках «Подешевели» и «Самые выгодные» квартиры, отмеченные «не нравится» (👎). Медианы, графики и срез рынка считаются по всем квартирам: рынок от ваших отметок не меняется">
+        <label class="zone-only ${DASH_NODIS ? "on" : ""}" title="Не показывать в списках «Подешевели» и «Самые выгодные» объекты, отмеченные «не нравится» (👎). Медианы, графики и срез рынка считаются по всем объектам: рынок от ваших отметок не меняется">
           <input type="checkbox" id="dashNoDis" ${DASH_NODIS ? "checked" : ""}><span class="sw-mini"></span><span>Исключить дизлайки</span></label>
       </div>
 
-      ${chartCard("chRooms", "span2", "Медианная цена по комнатности", `${scope}, каждая точка — одна проверка рынка`, DASH_TIP.rooms(Z))}
-      ${chartCard("chPpm", "", Z ? "Цена м² в зоне A" : "Цена м² по зонам", Z ? "медиана по комнатности, ₽/м²" : "медиана, ₽/м²", DASH_TIP.ppm(Z))}
+      ${chartCard("chRooms", "span2", chRoomsTitle, `${scope}, каждая точка — одна проверка рынка`, DASH_TIP.rooms(Z))}
+      ${chartCard("chPpm", "", Z ? "Цена м² в зоне A" : "Цена м² по зонам", Z ? "медиана по типам и комнатам, ₽/м²" : "медиана, ₽/м²", DASH_TIP.ppm(Z))}
       ${chartCard("chEvents", "", "Движение рынка", `<span id="evMeta"></span>`, DASH_TIP.events(Z),
         ` <button class="link sm" id="evMode" title="Переключить вид: сложить все проверки каждого дня в один столбик — или показать каждую проверку отдельно, с её временем под курсором"></button>`)}
       ${chartCard("chCount", "", Z ? "Предложение в зоне A" : "Предложение", "объектов в продаже", DASH_TIP.count(Z))}
       <div class="panel dash-card drops-card">${dcHead("Подешевели", "сильнее всего за период", DASH_TIP.drops(Z))}<div id="dropsBox"></div></div>
 
       <div class="panel dash-card span2">${dcHead("Срез рынка сейчас", `медианы по подходящим объектам; ${Z ? "только зона A" : "«все» — зоны A+B"}`, DASH_TIP.slice(Z))}
-        <table class="grid compact"><thead><tr><th title="Число комнат">Комнаты</th><th class="num" title="Объектов в продаже">Объектов</th>
-          <th class="num" title="Медианная цена">Цена, млн</th><th class="num" title="Медианная цена за м²">₽/м²</th><th class="num" title="Медианная общая площадь">м²</th>
-          ${Z ? "" : `<th class="num" title="Медиана ₽/м² в зоне A">₽/м² ${esc(zoneAShort())}</th><th class="num" title="Медиана ₽/м² в зоне B">₽/м² ${esc(zoneBShort())}</th>`}</tr></thead><tbody>
-          ${["1", "2", "3"].map(n => `<tr><td>${n}-комнатные</td><td class="num">${rr(n, "count") ?? "—"}</td><td class="num">${mln(rr(n, "median_price"))}</td>
-            <td class="num">${fmt(rr(n, "median_ppm"))}</td><td class="num">${rr(n, "median_area") ?? "—"}</td>
-            ${Z ? "" : `<td class="num">${fmt(roomZonePpm(n, "A"))}</td><td class="num">${fmt(roomZonePpm(n, "B"))}</td>`}</tr>`).join("")}
+        <table class="grid compact"><thead><tr><th title="Тип недвижимости и число комнат">Тип / комнаты</th><th class="num" title="Объектов в продаже">Объектов</th>
+          <th class="num" title="Медианная цена">Цена, млн</th><th class="num" title="Медианная цена за м² (для участков — за сотку)">₽/м²</th><th class="num" title="Медианная общая площадь (для участков — сотки)">м²</th>
+          ${Z ? "" : `<th class="num" title="Медиана ₽/м² (или ₽/сот.) в зоне A">₽/м² ${esc(zoneAShort())}</th><th class="num" title="Медиана ₽/м² (или ₽/сот.) в зоне B">₽/м² ${esc(zoneBShort())}</th>`}</tr></thead><tbody>
+          ${sliceRows}
           <tr class="total"><td>Все</td><td class="num">${cur.count ?? "—"}</td><td class="num">${mln(cur.median_price)}</td><td class="num">${fmt(cur.median_ppm)}</td>
             <td class="num">${cur.median_area ?? "—"}</td>${Z ? "" : `<td class="num">${fmt(rz("A", "median_ppm"))}</td><td class="num">${fmt(rz("B", "median_ppm"))}</td>`}</tr>
         </tbody></table></div>
@@ -307,10 +393,10 @@ function paintDashboard() {
           <th class="num" title="${Z ? "Объектов в зоне A" : `Объектов в ${regIn()}`}, у которых есть объявление на этом сайте">${Z ? "Зона A" : esc(regShort())}</th><th class="num" title="Снято с продажи за всё время">Снято</th><th>Последний сбор</th></tr></thead>
           <tbody>${srcRows}</tbody></table></div>
 
-      <div class="panel dash-card span3">${dcHead("Самые выгодные сейчас", `цена м² ниже медианы для той же комнатности и зоны${Z ? ", только зона A" : ""}`, DASH_TIP.deals(Z))}
+      <div class="panel dash-card span3">${dcHead("Самые выгодные сейчас", `цена м² (для участков — сотки) ниже медианы для такого же типа и зоны${Z ? ", только зона A" : ""}`, DASH_TIP.deals(Z))}
         ${dealsTable()}</div>
 
-      <div class="panel dash-card span3 likes-card">${dcHead("♥ Избранное", `отмеченные квартиры: цена, динамика, сравнение с рынком${Z ? " — только в зоне A" : ""}`, DASH_TIP.likes(Z))}
+      <div class="panel dash-card span3 likes-card">${dcHead("♥ Избранное", `отмеченные объекты: цена, динамика, сравнение с рынком${Z ? " — только в зоне A" : ""}`, DASH_TIP.likes(Z))}
         ${likesBlock()}</div>
     </div>`;
   el.querySelectorAll("[data-open]").forEach(a => a.onclick = () => openObject(a.dataset.open));
@@ -375,28 +461,36 @@ function drawDashCharts() {
   }
   const labels = S.map(s => tsLabel(s.ts));
   const xs = S.map(s => new Date(s.ts).getTime());  // настоящее время каждой проверки — ось времени
-  const byRooms = key => [
-    { label: "Все", data: S.map(s => partAll(s)[key] ?? null) },
-    ...["1", "2", "3"].map(n => ({ label: `${n}-комн.`, data: S.map(s => partRooms(s, n)[key] ?? null) })),
-  ];
+  const gKeys = activeGroupKeys(S, recent[recent.length - 1]);
+  const allBold = { borderWidth: 4, order: -1, pointHoverRadius: 7, pointRadius: labels.length < 12 ? 4 : 0 };
+  const byGroups = (key, { excludeLand = false, allLabel = "Все" } = {}) => {
+    const keys = excludeLand ? gKeys.filter(k => k !== "land") : gKeys;
+    return [
+      { label: allLabel, data: S.map(s => partAll(s)[key] ?? null), color: ALL_LINE_COLOR(), ds: allBold },
+      ...keys.map(gk => ({
+        label: groupLabel(gk, true),
+        data: S.map(s => (partGroups(s)[gk] || {})[key] ?? null),
+      })),
+    ];
+  };
   const box = $("#dropsBox");
   if (box) {
     box.innerHTML = dropsBlock();
     box.querySelectorAll("[data-card]").forEach(a => a.onclick = () => goToCard(a.dataset.card));
   }
   if (empty) return;
-  lineChart("chRooms", labels, byRooms("median_price"), v => `${mln(v)} млн`, xs);
+  lineChart("chRooms", labels, byGroups("median_price"), v => `${mln(v)} млн`, xs);
   if (DASH_ZONE) {
-    lineChart("chPpm", labels, byRooms("median_ppm"), v => fmt(v), xs);
-    lineChart("chCount", labels, byRooms("count").map((x, i) => i ? x : { ...x, label: `${zoneAShort()} (A)` }), v => fmt(v), xs);
+    lineChart("chPpm", labels, byGroups("median_ppm", { excludeLand: true }), v => fmt(v), xs);
+    lineChart("chCount", labels, byGroups("count", { allLabel: `${zoneAShort()} (A)` }), v => fmt(v), xs);
   } else {
     lineChart("chPpm", labels, [
-      { label: `${regShort()} A+B`, data: S.map(s => s.city.median_ppm) },
+      { label: `${regShort()} A+B`, data: S.map(s => s.city.median_ppm), color: ALL_LINE_COLOR(), ds: allBold },
       { label: `${zoneAShort()} (A)`, data: S.map(s => s.zones.A.median_ppm) },
       { label: `${zoneBShort()} (B)`, data: S.map(s => s.zones.B.median_ppm) },
     ], v => fmt(v), xs);
     lineChart("chCount", labels, [
-      { label: `${regShort()} A+B`, data: S.map(s => s.city.count) },
+      { label: `${regShort()} A+B`, data: S.map(s => s.city.count), color: ALL_LINE_COLOR(), ds: allBold },
       { label: `${zoneAShort()} (A)`, data: S.map(s => s.zones.A.count) },
     ], v => fmt(v), xs);
   }
@@ -477,21 +571,21 @@ function dropsBlock() {
     if (best) rows.push({ o, ...best });
   }
   rows.sort((a, b) => a.d - b.d);
-  if (!rows.length) return `<div class="empty small"><b>Снижений цены пока нет</b>За выбранный период ни одна подходящая квартира${DASH_ZONE ? " в зоне A" : ""} не подешевела. Как только продавцы начнут снижать цены, самые сильные снижения появятся здесь — с этими продавцами проще торговаться.</div>`;
+  if (!rows.length) return `<div class="empty small"><b>Снижений цены пока нет</b>За выбранный период ни один подходящий объект${DASH_ZONE ? " в зоне A" : ""} не подешевел. Как только продавцы начнут снижать цены, самые сильные снижения появятся здесь — с этими продавцами проще торговаться.</div>`;
   const days = o => Math.max(0, Math.round((now - new Date(o.first_seen).getTime()) / 864e5));
   return `<div class="drops">${rows.slice(0, 8).map(({ o, d, p0, p1, src, relisted }) => `<button class="drop" data-card="${esc(o.id)}" title="${esc(`${o.address || ""}\n${relisted ? `Перевыставлено дешевле (ранее ${SRC[src]}): ` : `${SRC[src]}: `}${fmt(p0)} → ${fmt(p1)} ₽ (${signed(d)}). Клик — карточка в подборке`)}">
-      <span class="d-main"><b>${o.rooms === 0 ? "студия" : `${o.rooms}-к`}, ${o.area} м²</b> <span class="meta">${esc(shortAddr(o.address))}</span></span>
+      <span class="d-main"><b>${esc(objShort(o))}</b> <span class="meta">${esc(shortAddr(o.address))}</span></span>
       <span class="d-price">${mln(p0)} → <b>${mln(p1)}</b> млн</span>
       <span class="d-pct">${relisted ? "↻ " : ""}${signed(d)}</span>
       <span class="d-age">${days(o)} дн.</span></button>`).join("")}
-    ${rows.length > 8 ? `<div class="meta d-more">ещё ${rows.length - 8} ${plural(rows.length - 8, "квартира", "квартиры", "квартир")} подешевели</div>` : ""}</div>`;
+    ${rows.length > 8 ? `<div class="meta d-more">ещё ${rows.length - 8} ${plural(rows.length - 8, "объект подешевел", "объекта подешевели", "объектов подешевели")}</div>` : ""}</div>`;
 }
 
 const shortAddr = a => {
   let s = String(a || "");
   const terms = (SETTINGS && SETTINGS.region && Array.isArray(SETTINGS.region.address_strip_terms) && SETTINGS.region.address_strip_terms.length)
     ? SETTINGS.region.address_strip_terms
-    : ["Россия", "Республика Крым", "городской округ Ялта", "Ялта"];
+    : ["Россия"];
   for (const t of terms) {
     if (!t) continue;
     const escT = String(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -500,45 +594,77 @@ const shortAddr = a => {
   return s.slice(0, 40);
 };
 
-// Квартиры для списков дашборда: вся Ялта (A+B) или только круг (A); скрытые (👎) — по галочке
+// Объекты для списков дашборда: зоны A+B или только зона A; скрытые (👎) — по галочке
 function scopeObjs() {
   return cityObjs().filter(o => (!DASH_ZONE || o.zone === "A") && !(DASH_NODIS && o.disliked));
 }
 
 function cityObjs() {
-  return OBJS.filter(o => o.active && !o.excluded && (o.zone === "A" || o.zone === "B") && o.price_m2);
+  return OBJS.filter(o => o.active && !o.excluded && (o.zone === "A" || o.zone === "B") && (o.price_m2 || o.price_sot || o.price));
 }
 
-function roomZonePpm(n, z) {
-  return median(cityObjs().filter(o => String(o.rooms) === n && o.zone === z).map(o => o.price_m2));
+function objMetricVal(o) {
+  if (!o) return null;
+  return (o.property_type === "land") ? (o.price_sot || null) : (o.price_m2 || null);
 }
 
-function marketPpm(o) {
-  const peers = OBJS.filter(x => x.active && !x.excluded && x.zone === o.zone && x.rooms === o.rooms && x.price_m2).map(x => x.price_m2);
+function objMetricFmt(o) {
+  if (!o) return "—";
+  if (o.property_type === "land") return o.price_sot ? `${fmt(o.price_sot)} ₽/сот.` : "—";
+  return fmt(o.price_m2);
+}
+
+function groupZoneMetric(gk, z) {
+  const isLand = gk === "land";
+  const vals = cityObjs()
+    .filter(o => objGroupKey(o) === gk && o.zone === z)
+    .map(o => isLand ? o.price_sot : o.price_m2)
+    .filter(Boolean);
+  return median(vals);
+}
+
+function marketMetric(o) {
+  const pt = o.property_type || "flat";
+  const isLand = pt === "land";
+  const peers = OBJS.filter(x => {
+    if (!x.active || x.excluded || x.zone !== o.zone) return false;
+    if ((x.property_type || "flat") !== pt) return false;
+    if (pt === "flat" && x.rooms !== o.rooms) return false;
+    return isLand ? !!x.price_sot : !!x.price_m2;
+  }).map(x => isLand ? x.price_sot : x.price_m2);
   return peers.length >= 3 ? median(peers) : null;
 }
+const marketPpm = marketMetric;
 
 function dealsTable() {
-  const rows = scopeObjs().map(o => ({ o, m: marketPpm(o) })).filter(x => x.m).map(x => ({ ...x, d: pct(x.o.price_m2, x.m) }))
+  const rows = scopeObjs()
+    .map(o => {
+      const val = objMetricVal(o);
+      const m = val ? marketMetric(o) : null;
+      return { o, val, m };
+    })
+    .filter(x => x.m && x.val)
+    .map(x => ({ ...x, d: pct(x.val, x.m) }))
     .filter(x => x.d < 0).sort((a, b) => a.d - b.d).slice(0, 10);
   if (!rows.length) return `<div class="empty small">Пока недостаточно данных</div>`;
-  return `<table class="grid compact clickable"><thead><tr><th></th><th>Квартира</th><th>Адрес</th><th>Зона</th><th class="num">Цена</th><th class="num">₽/м²</th>
-    <th class="num" title="Насколько цена м² ниже медианы для такой же комнатности в той же зоне">к рынку</th><th>Сайты</th></tr></thead><tbody>
+  return `<table class="grid compact clickable"><thead><tr><th></th><th>Объект</th><th>Адрес</th><th>Зона</th><th class="num">Цена</th><th class="num" title="Цена за м² (для участков — ₽/сот.)">₽/м²</th>
+    <th class="num" title="Насколько цена м² (или сотки для участков) ниже медианы для такого же типа и комнатности в той же зоне">к рынку</th><th>Сайты</th></tr></thead><tbody>
     ${rows.map(({ o, d }) => `<tr data-card="${esc(o.id)}" title="Клик — открыть карточку">
-      <td>${o.liked ? '<span class="lk">♥</span>' : ""}</td><td>${o.rooms}-к, ${o.area} м², ${o.floor ?? "?"}/${o.floors ?? "?"} эт.</td>
+      <td>${o.liked ? '<span class="lk">♥</span>' : ""}</td><td>${esc(objTitle(o))}</td>
       <td class="addr-cell">${esc(o.address)}</td><td><i class="zdot ${o.zone}"></i> ${ZONE_SHORT[o.zone]}</td>
-      <td class="num">${mln(o.price)} млн</td><td class="num">${fmt(o.price_m2)}</td><td class="num good">${signed(d)}</td>
+      <td class="num">${mln(o.price)} млн</td><td class="num">${objMetricFmt(o)}</td><td class="num good">${signed(d)}</td>
       <td>${o.sources.map(s => `<i class="sdot ${s}" title="${SRC[s]}"></i>`).join(" ")}</td></tr>`).join("")}</tbody></table>`;
 }
 
 function likesBlock() {
   const L = OBJS.filter(o => o.liked && (!DASH_ZONE || o.zone === "A"));
-  if (!L.length) return `<div class="empty small"><b>${DASH_ZONE && OBJS.some(o => o.liked) ? "В зоне A избранных нет" : "Пока пусто"}</b>${DASH_ZONE && OBJS.some(o => o.liked) ? "Отмеченные квартиры находятся вне зоны A — выключите «Только зона A», чтобы их увидеть" : "Отмечайте квартиры сердечком на карточке — здесь появится их сводка"}</div>`;
+  if (!L.length) return `<div class="empty small"><b>${DASH_ZONE && OBJS.some(o => o.liked) ? "В зоне A избранных нет" : "Пока пусто"}</b>${DASH_ZONE && OBJS.some(o => o.liked) ? "Отмеченные объекты находятся вне зоны A — выключите «Только зона A», чтобы их увидеть" : "Отмечайте объекты сердечком на карточке — здесь появится их сводка"}</div>`;
   const rows = L.map(o => {
     const firsts = o.items.map(i => (i.history || [])[0]).filter(Boolean).map(h => h[1]);
     const start = firsts.length ? Math.min(...firsts) : o.price;
-    const m = marketPpm(o);
-    return { o, start, ch: pct(o.price, start), mk: m ? pct(o.price_m2, m) : null };
+    const val = objMetricVal(o);
+    const m = val ? marketMetric(o) : null;
+    return { o, start, ch: pct(o.price, start), mk: (m && val) ? pct(val, m) : null };
   });
   const active = rows.filter(r => r.o.active);
   const avgMk = active.filter(r => r.mk != null);
@@ -547,16 +673,16 @@ function likesBlock() {
     <div title="Из них в продаже хотя бы на одном сайте"><b>${active.length}</b><span>в продаже</span></div>
     <div title="Сняты со всех сайтов"><b>${rows.length - active.length}</b><span>сняты</span></div>
     <div title="Сколько избранных подешевело с момента появления в базе"><b>${rows.filter(r => r.ch < 0).length}</b><span>подешевели</span></div>
-    <div title="Средняя разница цены м² избранных с медианой рынка той же комнатности и зоны"><b>${avgMk.length ? signed(avgMk.reduce((a, r) => a + r.mk, 0) / avgMk.length) : "—"}</b><span>к рынку, ₽/м²</span></div>
+    <div title="Средняя разница цены м² (или сотки) избранных с медианой рынка того же типа и зоны"><b>${avgMk.length ? signed(avgMk.reduce((a, r) => a + r.mk, 0) / avgMk.length) : "—"}</b><span>к рынку</span></div>
   </div>`;
-  return sum + `<table class="grid compact clickable"><thead><tr><th>Квартира</th><th>Адрес</th><th>Зона</th><th class="num">Цена</th>
-    <th class="num" title="Изменение цены с момента первого появления в базе">с начала</th><th class="num">₽/м²</th>
-    <th class="num" title="Цена м² относительно медианы рынка той же комнатности и зоны">к рынку</th><th>Статус</th><th></th></tr></thead><tbody>
+  return sum + `<table class="grid compact clickable"><thead><tr><th>Объект</th><th>Адрес</th><th>Зона</th><th class="num">Цена</th>
+    <th class="num" title="Изменение цены с момента первого появления в базе">с начала</th><th class="num" title="Цена за м² (для участков — ₽/сот.)">₽/м²</th>
+    <th class="num" title="Цена м² (или сотки) относительно медианы рынка того же типа и зоны">к рынку</th><th>Статус</th><th></th></tr></thead><tbody>
     ${rows.sort((a, b) => (b.o.active - a.o.active) || (a.mk ?? 99) - (b.mk ?? 99)).map(({ o, ch, mk }) => `<tr>
-      <td data-card="${esc(o.id)}" class="lnk" title="Открыть карточку в подборке">${o.rooms}-к, ${o.area} м², ${o.floor ?? "?"}/${o.floors ?? "?"} эт.</td>
+      <td data-card="${esc(o.id)}" class="lnk" title="Открыть карточку в подборке">${esc(objTitle(o))}</td>
       <td class="addr-cell">${esc(o.address)}</td><td><i class="zdot ${o.zone}"></i> ${ZONE_SHORT[o.zone]}</td>
       <td class="num">${mln(o.price)} млн</td><td class="num ${ch < 0 ? "good" : ch > 0 ? "bad" : ""}">${ch ? signed(ch) : "без изменений"}</td>
-      <td class="num">${fmt(o.price_m2)}</td><td class="num ${mk < 0 ? "good" : mk > 0 ? "bad" : ""}">${mk == null ? "—" : signed(mk)}</td>
+      <td class="num">${objMetricFmt(o)}</td><td class="num ${mk < 0 ? "good" : mk > 0 ? "bad" : ""}">${mk == null ? "—" : signed(mk)}</td>
       <td>${o.active ? `в продаже · ${o.sources.map(s => `<i class="sdot ${s}" title="${SRC[s]}"></i>`).join(" ")}` : `<span class="tag bad" title="${esc(o.items.map(i => `${SRC[i.source]}: ${goneTip(i)}`).join("\n"))}">снято</span>`}</td>
       <td><button class="icon-btn" data-open="${esc(o.id)}" title="История цен">${ICON.chart}</button></td></tr>`).join("")}</tbody></table>`;
 }
@@ -678,7 +804,7 @@ function eventText(e, o) {
     const it = o && o.items.find(i => i.source === e.source && i.source_id === e.source_id);
     if (o && o.relisted && (!it || it.active) && e.new_value && Math.abs(e.new_value - o.relisted.old) >= 50000) {
       const d = e.new_value - o.relisted.old;
-      tail = ` · <span class="${d < 0 ? "good" : "bad"}" title="${esc(`Ранее эта же квартира продавалась на ${SRC[o.relisted.oldSrc]} за ${fmt(o.relisted.old)} ₽`)}">↻ перевыставлено (${d > 0 ? "+" : "−"}${fmt(Math.abs(d))} ₽ к прежним ${mln(o.relisted.old)} млн)</span>`;
+      tail = ` · <span class="${d < 0 ? "good" : "bad"}" title="${esc(`Ранее этот же объект продавался на ${SRC[o.relisted.oldSrc]} за ${fmt(o.relisted.old)} ₽`)}">↻ перевыставлено (${d > 0 ? "+" : "−"}${fmt(Math.abs(d))} ₽ к прежним ${mln(o.relisted.old)} млн)</span>`;
     }
     return `новое объявление, ${fmt(e.new_value)} ₽${tail}`;
   }
@@ -691,14 +817,14 @@ function changeTile(t) {
   const o = t.o, e0 = t.list[0], picking = !!(o && MERGE_PICK === o.id), expOn = !!(o && EXPORT_PICK.has(o.id));
   const spOn = typeof canSpotlight === "function" && canSpotlight();
   const isSpot = !!(o && typeof SPOTLIGHT !== "undefined" && SPOTLIGHT && SPOTLIGHT.id === o.id);
-  const head = o ? `${o.rooms ?? "?"}-к, ${o.area ?? "?"} м², ${o.floor ?? "?"}/${o.floors ?? "?"} эт.` : esc(e0.title || "");
+  const head = esc(objTitle(o || e0) || e0.title || "");
   const img = o && o.img ? `<img src="/img/${encodeURIComponent(o.img.source)}/${encodeURIComponent(o.img.source_id)}" loading="lazy" alt="" onerror="this.remove()">` : "";
   const sites = [...new Set(t.list.map(e => e.source))];
   return `<article class="ch-tile ${o && o.liked ? "liked" : ""} ${picking ? "merging" : ""} ${expOn ? "exporting" : ""} ${isSpot ? "spotlighted" : ""}" ${o ? `data-id="${esc(o.id)}"` : ""}>
     <div class="ch-img">${img}${o ? `<span class="pill zone-${o.zone}" title="${esc(ZONE_TIP[o.zone])}">${ZONE_SHORT[o.zone]}</span>` : ""}</div>
     <div class="ch-body">
       ${picking ? `<div class="merge-note ch" title="Нажмите значок объединения на второй карточке — она вольётся в эту. Повторный клик сюда или Esc — отмена">${ICON.merge}<span>Выберите вторую карточку (Esc — отмена)</span></div>` : ""}
-      ${isSpot ? `<div class="spot-note ch"><span>👁 ${esc(SPOTLIGHT.from)} показывает эту квартиру</span></div>` : ""}
+      ${isSpot ? `<div class="spot-note ch"><span>👁 ${esc(SPOTLIGHT.from)} показывает этот объект</span></div>` : ""}
       <div class="ch-title"><b>${head}</b>${o && o.liked ? ' <span class="lk" title="В избранном">♥</span>' : ""}
         <span class="ch-price" title="Текущая цена объекта (минимальная среди активных объявлений)">${o ? `${fmt(o.price)} ₽` : ""}</span></div>
       <div class="addr" title="${o && o.manual_merged ? "Адрес основной карточки" : "Адрес"}">${ICON.pin}<span>${esc((o && o.address) || e0.address || "")}</span></div>
@@ -712,7 +838,7 @@ function changeTile(t) {
         <span class="ch-when">${tsLabel(e.ts)}</span><i class="sdot ${e.source}" title="${SRC[e.source]}"></i> <span>${SRC[e.source]}: ${eventText(e, o)}</span>
         ${link}</li>`;
       }).join("")}</ul>
-      ${o ? `<div class="ch-acts"><button class="btn-sec sm" data-card="${esc(o.id)}" title="Открыть эту квартиру в подборке">В подборке</button>
+      ${o ? `<div class="ch-acts"><button class="btn-sec sm" data-card="${esc(o.id)}" title="Открыть этот объект в подборке">В подборке</button>
         <button class="btn-sec sm" data-open="${esc(o.id)}" title="Окно с историей цен по каждому сайту">${ICON.chart}История цен</button>
         <span class="ch-acts-r">${spOn ? `<button class="icon-btn sm spotlight-btn" data-spot="${esc(o.id)}" title="Подсветить партнёру по локальной сети">${ICON.spot}</button>` : ""}<button class="icon-btn sm export-btn ${expOn ? "on" : ""}" data-export="${esc(o.id)}" title="${esc(exportBtnTip(o))}">${ICON.share}</button>${o.manual_merged ? `<button class="icon-btn sm unmerge-btn" data-unmerge="${esc(o.id)}" title="${esc(unmergeBtnTip(o))}">${ICON.unmerge}</button>` : ""}<button class="icon-btn sm merge-btn ${picking ? "on" : ""}" data-merge="${esc(o.id)}" title="${esc(mergeBtnTip(o))}">${ICON.merge}</button></span></div>` : ""}
     </div></article>`;
@@ -795,9 +921,9 @@ function openObject(id, focusNote = false) {
     <div class="m-head">
       <div class="m-img">${o.img ? `<img src="/img/${encodeURIComponent(o.img.source)}/${encodeURIComponent(o.img.source_id)}" alt="">` : ""}</div>
       <div class="m-info">
-        <div class="m-title">${o.rooms === 0 ? "Студия" : `${o.rooms}-комнатная`}, ${o.area} м², этаж ${o.floor ?? "?"} из ${o.floors ?? "?"}</div>
+        <div class="m-title">${esc(objTitle(o, { full: true }))}</div>
         <div class="addr">${ICON.pin}<span>${esc(o.address)}</span></div>
-        <div class="m-price" title="Минимальная цена среди активных объявлений">${fmt(o.price)} ₽ <span class="meta">${fmt(o.price_m2)} ₽/м²</span> ${oldPrice(o)}</div>
+        <div class="m-price" title="Минимальная цена среди активных объявлений">${fmt(o.price)} ₽ <span class="meta">${o.property_type === "land" ? (o.price_sot ? `${fmt(o.price_sot)} ₽/сот.` : "—") : `${fmt(o.price_m2)} ₽/м²`}</span> ${oldPrice(o)}</div>
         <div class="tags">${tags(o)}</div>
         ${(typeof canSpotlight === "function" && canSpotlight()) ? `<div class="m-lan-acts" id="mLanActs">
           <button type="button" class="btn-sec sm spotlight-btn" id="mSpotBtn" data-spot="${esc(o.id)}">${ICON.spot}Подсветить партнёру</button>
@@ -806,7 +932,7 @@ function openObject(id, focusNote = false) {
         ${offers(o, true)}
         <div class="m-note">
           <label for="objNote">Личная заметка</label>
-          <textarea id="objNote" rows="2" maxlength="2000" placeholder="Впечатления от квартиры, контакты, итог звонка, условия торга…">${esc(o.note || "")}</textarea>
+          <textarea id="objNote" rows="2" maxlength="2000" placeholder="Впечатления от объекта, контакты, итог звонка, условия торга…">${esc(o.note || "")}</textarea>
           <div class="m-note-acts">
             <span class="meta" id="noteStatus">${o.note_ts ? `сохранено ${tsLabel(o.note_ts)}` : "хранится только у вас, в базе"}</span>
             <span class="m-note-btns">

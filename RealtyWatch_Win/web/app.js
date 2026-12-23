@@ -1,7 +1,7 @@
 "use strict";
 const SRC = { cian: "ЦИАН", avito: "Авито", yandex: "Яндекс" };
-const ZONE = { A: "Красный круг", B: "Остальная Ялта", C: "Посёлки Большой Ялты" };
-const ZONE_SHORT = { A: "Круг", B: "Ялта", C: "Посёлок" };
+const ZONE = { A: "Зона A", B: "Город", C: "Пригороды" };
+const ZONE_SHORT = { A: "Зона A", B: "Город", C: "Пригород" };
 const RENO = { design: "дизайнерский ремонт", euro: "евроремонт", cosmetic: "косметический ремонт", old: "старый ремонт",
   finish: "чистовая отделка", none: "без ремонта", any: "с ремонтом" };
 const RENO_RANK = { design: 6, euro: 5, cosmetic: 4, finish: 3, old: 2, any: 1 };
@@ -87,11 +87,11 @@ const store = {
 };
 // Первый запуск: в базе нет объявлений, поэтому пуста и вкладка — коротко объясняем, что здесь будет
 const TAB_ABOUT = {
-  cards: "Карточки найденных квартир: фото, цена и её история по каждому сайту, адрес, этаж, площадь, ремонт. Рядом карта — наведите на карточку, и точка подсветится. Сердечком отмечают то, за чем хочется следить: такие квартиры попадают на дашборд.",
-  table: "Те же квартиры одним списком: цена, ₽/м², комнаты, площадь, этаж, ремонт, адрес, дата находки. Клик по заголовку колонки сортирует (порядок запоминается), клик по строке открывает карточку в подборке.",
-  changes: "Что изменилось на рынке между проверками: появилось новое объявление, квартиру сняли с продажи, продавец поднял или снизил цену. Можно выбрать период, типы изменений и отфильтровать по зоне, комнатам, цене и другим параметрам. Первичная загрузка сайта изменениями не считается.",
+  cards: "Карточки найденных объектов: фото, цена и её история по каждому сайту, адрес, параметры, ремонт. Рядом карта — наведите на карточку, и точка подсветится. Сердечком отмечают то, за чем хочется следить: такие объекты попадают на дашборд.",
+  table: "Те же объекты одним списком: цена, ₽/м², комнаты, площадь, этаж, ремонт, адрес, дата находки. Клик по заголовку колонки сортирует (порядок запоминается), клик по строке открывает карточку в подборке.",
+  changes: "Что изменилось на рынке между проверками: появилось новое объявление, объект сняли с продажи, продавец поднял или снизил цену. Можно выбрать период, типы изменений и отфильтровать по зоне, комнатам, цене и другим параметрам. Первичная загрузка сайта изменениями не считается.",
   runs: "История сборов: когда запускался каждый сайт, сколько страниц прочитано и объявлений собрано, сколько новых и снятых. У каждого прогона есть подробный журнал — по нему видно, где сбор споткнулся.",
-  imports: "Подборки карточек (.rwcards.zip или по сети) от других устройств: новые и совпавшие квартиры интегрируются без искажения статистики рынка, а уже снятые с продажи или исчезнувшие из свежей выдачи помечаются как неактуальные с указанием причины.",
+  imports: "Подборки карточек (.rwcards.zip или по сети) от других устройств: новые и совпавшие объекты интегрируются без искажения статистики рынка, а уже снятые с продажи или исчезнувшие из свежей выдачи помечаются как неактуальные с указанием причины.",
 };
 const aboutTab = key => ALL.length ? "" : `<div class="about"><b>Краткое описание</b><p>${TAB_ABOUT[key]}</p></div>`;
 
@@ -112,6 +112,76 @@ const PROP_TYPES = {
 };
 const propLabel = pt => (PROP_TYPES[pt] || PROP_TYPES.flat).short;
 const fmtSot = v => v == null || !Number.isFinite(+v) ? "—" : (+v % 1 === 0 ? String(+v) : (+v).toFixed(1).replace(".", ","));
+const roomsText = (n, full = false) => {
+  if (n === 0 || n === "0") return "студия";
+  if (n == null || n === "" || !Number.isFinite(+n)) return "";
+  const r = +n;
+  return full ? `${r} ${plural(r, "комната", "комнаты", "комнат")}` : `${r} комн.`;
+};
+const sotText = (v, full = false) => {
+  if (v == null || v === "" || !Number.isFinite(+v)) return "";
+  const num = +v;
+  const s = fmtSot(num);
+  if (!full) return `${s} сот.`;
+  const word = (num % 1 !== 0) ? "сотки" : plural(Math.round(num), "сотка", "сотки", "соток");
+  return `${s} ${word}`;
+};
+const floorsText = (floor, floors, full = false) => {
+  if (floor == null && floors == null) return "";
+  if (floor != null && floors != null) return full ? `этаж ${floor} из ${floors}` : `${floor}/${floors} эт.`;
+  if (floor != null) return full ? `${floor} этаж` : `${floor} эт.`;
+  return full ? `${floors} ${plural(+floors, "этаж", "этажа", "этажей")}` : `${floors} эт.`;
+};
+function objTitle(o, { full = false, includePrice = false } = {}) {
+  if (!o) return "";
+  const pt = String(o.property_type || "flat").trim().toLowerCase();
+  const parts = [];
+  if (pt === "land") {
+    parts.push("Участок");
+    if (o.plot_area != null) parts.push(sotText(o.plot_area, full));
+  } else if (pt === "house" || pt === "townhouse" || pt === "dacha") {
+    parts.push({ house: "Дом", townhouse: "Таунхаус", dacha: "Дача" }[pt]);
+    if (o.rooms != null && o.rooms !== "") {
+      const rt = roomsText(o.rooms, full);
+      if (rt) parts.push(rt);
+    }
+    if (o.area != null) parts.push(`${o.area} м²`);
+    if (o.plot_area != null) parts.push(`уч. ${sotText(o.plot_area, false)}`);
+    if (o.floors != null) parts.push(`${o.floors} эт.`);
+  } else {
+    if (o.rooms === 0 || o.rooms === "0") {
+      parts.push("Студия");
+    } else {
+      parts.push("Квартира");
+      if (o.rooms != null && o.rooms !== "") {
+        const rt = roomsText(o.rooms, full);
+        if (rt) parts.push(rt);
+      }
+    }
+    if (o.area != null) parts.push(`${o.area} м²`);
+    const fl = floorsText(o.floor, o.floors, full);
+    if (fl) parts.push(fl);
+  }
+  if (includePrice && o.price) parts.push(`${fmt(o.price)} ₽`);
+  return parts.join(", ");
+}
+function objShort(o) {
+  if (!o) return "";
+  const pt = String(o.property_type || "flat").trim().toLowerCase();
+  if (pt === "land") return o.plot_area != null ? `Участок, ${sotText(o.plot_area, false)}` : "Участок";
+  if (pt === "house" || pt === "townhouse" || pt === "dacha") {
+    const lbl = { house: "Дом", townhouse: "Таунхаус", dacha: "Дача" }[pt];
+    return [lbl, o.area != null && `${o.area} м²`, o.plot_area != null && `уч. ${sotText(o.plot_area, false)}`].filter(Boolean).join(", ");
+  }
+  const r = (o.rooms === 0 || o.rooms === "0") ? "Студия" : (o.rooms != null && o.rooms !== "" ? `${o.rooms} комн.` : "Квартира");
+  return [r, o.area != null && `${o.area} м²`].filter(Boolean).join(", ");
+}
+const typesLabel = cfg => {
+  const pts = (cfg && cfg.filters && Array.isArray(cfg.filters.property_types) && cfg.filters.property_types.length)
+    ? cfg.filters.property_types : ["flat"];
+  if (pts.length === 1) return (PROP_TYPES[pts[0]]?.label || "объекты").toLowerCase().split(" /")[0];
+  return "недвижимость";
+};
 const optNumVal = sel => {
   const el = $(sel);
   if (!el) return null;
@@ -187,12 +257,13 @@ function applyRegionLabels(cfg) {
   }
   const grp = $("#btnGroup");
   if (grp) grp.title = `Разделить карточки на блоки по зонам (${ZONE_SHORT.A} / ${ZONE_SHORT.B} / ${ZONE_SHORT.C}) или показать одним списком`;
+  const subDef = `${reg.short_name || "Регион"} · ${typesLabel(cfg)}`;
   const bs = $("#brandSub");
-  if (bs) bs.textContent = cfg.session_name || `${reg.short_name || "Ялта"} · квартиры`;
+  if (bs) bs.textContent = cfg.session_name || subDef;
   const sn = $("#sessionName"), sr = $("#sessionReg");
-  if (sn) sn.textContent = cfg.session_name || `${reg.short_name || "Ялта"} · квартиры`;
-  if (sr) sr.textContent = reg.display_name || reg.short_name || "Ялта";
-  document.title = `RealtyWatch — ${cfg.session_name || reg.display_name || "Ялта"}`;
+  if (sn) sn.textContent = cfg.session_name || subDef;
+  if (sr) sr.textContent = reg.display_name || reg.short_name || "Регион";
+  document.title = `RealtyWatch — ${cfg.session_name || reg.display_name || "RealtyWatch"}`;
 }
 async function loadSettings() {
   SETTINGS = await api("/api/settings");
@@ -388,23 +459,24 @@ function renderHeader(rows, zoneRows = null) {
   const fresh = OBJS.filter(o => o.fresh.length).length, nb = $("#hideNew");
   nb.textContent = fresh || "";
   nb.hidden = !fresh;
-  nb.title = fresh ? `В ${fresh} ${plural(fresh, "скрытую квартиру", "скрытые квартиры", "скрытых квартир")} после скрытия добавились объявления — ` +
-    "это может быть новая квартира в том же доме или та же квартира на другом сайте. Откройте «Скрытые»: эти карточки там первые, новые объявления подсвечены" : "";
+  nb.title = fresh ? `В ${fresh} ${plural(fresh, "скрытый объект", "скрытых объекта", "скрытых объектов")} после скрытия добавились объявления — ` +
+    "это может быть новый объект рядом или тот же объект на другом сайте. Откройте «Скрытые»: эти карточки там первые, новые объявления подсвечены" : "";
   $("#fNoDisBox").classList.toggle("off", $("#fHidden").checked);  // в «Скрытых» галочка ни на что не влияет
   updateExportBtnUI();
   const ppm = median(rows.map(o => o.price_m2).filter(Boolean));
   const pr = median(rows.map(o => o.price).filter(Boolean));
   const multi = rows.filter(o => o.sources.length > 1).length;
   $("#kpis").innerHTML = ["runs", "imports", "settings", "dashboard", "changes"].includes(view) ? "" : `
-    <div class="kpi" title="Объектов по текущим фильтрам. Объект — одна квартира; её объявления с разных сайтов объединены"><b>${rows.length}</b><span>${plural(rows.length, "объект", "объекта", "объектов")}</span></div>
+    <div class="kpi" title="Объектов по текущим фильтрам. Объявления одного объекта с разных сайтов объединены"><b>${rows.length}</b><span>${plural(rows.length, "объект", "объекта", "объектов")}</span></div>
     <div class="kpi gold" title="Медиана цены за м² по показанным объектам: половина дешевле, половина дороже"><b>${fmt(ppm)}</b><span>медиана, ₽/м²</span></div>
     <div class="kpi" title="Медианная цена показанных объектов"><b>${mln(pr)}</b><span>медиана, млн ₽</span></div>
     <div class="kpi" title="Сколько показанных объектов найдено сразу на двух или трёх сайтах"><b>${multi}</b><span>на 2+ сайтах</span></div>`;
   const by = ALL.reduce((m, r) => (m[r.source] = (m[r.source] || 0) + 1, m), {});
+  const regGen = (SETTINGS && SETTINGS.region && (SETTINGS.region.genitive_name || SETTINGS.region.short_name || SETTINGS.region.display_name)) || "";
   $("#viewSub").textContent = view === "runs" ? "История запусков парсеров"
     : view === "imports" ? (IMP_BATCH_ID ? "Подборка импорта" : "Импортированные подборки карточек и заметки")
     : view === "settings" ? "Параметры поиска, геозона, сбор данных и база"
-    : view === "dashboard" ? `Сводка рынка Ялты · в базе ${OBJS.length} ${plural(OBJS.length, "объект", "объекта", "объектов")} из ${ALL.length} объявлений`
+    : view === "dashboard" ? `Сводка рынка${regGen ? ` ${regGen}` : ""} · в базе ${OBJS.length} ${plural(OBJS.length, "объект", "объекта", "объектов")} из ${ALL.length} объявлений`
     : view === "changes" ? "Новые, снятые, изменения цен — по каждому сайту. Первичная загрузка сайтов изменениями не считается"
     : `В базе ${OBJS.length} ${plural(OBJS.length, "объект", "объекта", "объектов")} из ${ALL.length} объявлений · ` + Object.keys(SRC).map(k => `${SRC[k]} ${by[k] || 0}`).join(" · ");
 }
@@ -430,9 +502,9 @@ function render() {
 
 // ---------- карточки ----------
 const ZONE_TIP = {
-  A: "Зона A — внутри красного круга с GeoZone_v1.jpg (радиус ~1 км)",
-  B: "Зона B — город Ялта вне красного круга (по официальной границе города)",
-  C: "Зона C — посёлок Большой Ялты (Ливадия, Массандра, Кореиз, Гурзуф и др.)",
+  A: "Зона A — выделенная зона (круг или полигон)",
+  B: "Зона B — основная территория города вне зоны A",
+  C: "Зона C — пригороды и посёлки в пределах внешней границы",
 };
 const SELLER_TIP = { owner: "Продаёт собственник — по отметке на сайте", agent: "Продаёт агент или агентство недвижимости",
   developer: "Продаёт застройщик (новостройка, договор с застройщиком)" };
@@ -922,11 +994,7 @@ let MAIN = null, SIDE = null, hl = null;
 let PICK = null;  // карточка, к которой перешли из таблицы/дашборда: подсвечена, пока по ней не кликнут
 let MERGE_PICK = null, mergeBusy = false;  // выбранная первая (основная) карточка для ручного объединения
 
-const objBrief = o => {
-  if (!o) return "";
-  const r = o.rooms === 0 ? "студия" : o.rooms != null ? `${o.rooms}-к` : "";
-  return [r, o.area != null && `${o.area} м²`, o.price && `${fmt(o.price)} ₽`].filter(Boolean).join(", ");
-};
+const objBrief = o => objTitle(o, { includePrice: true });
 
 function manualTip(o) {
   const list = o.items.map(i => `${SRC[i.source]} · ${fmt(i.price)} ₽${i.area ? ` (${i.area} м², ${i.floor ?? "?"}/${i.floors ?? "?"} эт.)` : ""}`).join("\n");
@@ -1174,12 +1242,7 @@ function markerPopupHtml(o) {
   const links = o.items.map(i => i.off_site
     ? `<span class="off-link" title="${esc(offTip(i, o.active))}">${SRC[i.source]} · ${fmt(i.price)} ₽ (нет на сайте)</span>`
     : `<a href="${esc(i.url)}" target="_blank" rel="noopener">${SRC[i.source]} · ${fmt(i.price)} ₽ →</a>`).join("<br>");
-  const pt = o.property_type || "flat";
-  const infoLine = pt === "flat"
-    ? `${o.rooms ?? "?"}-к, ${o.area ?? "?"} м², ${o.floor ?? "?"}/${o.floors ?? "?"} эт.`
-    : pt === "land"
-      ? `Участок, ${fmtSot(o.plot_area)} соток`
-      : `${esc(propLabel(pt))}, ${o.area ?? "?"} м²${o.plot_area != null ? `, ${fmtSot(o.plot_area)} сот.` : ""}`;
+  const infoLine = esc(objTitle(o));
   return `<b>${fmt(o.price)} ₽</b>${o.liked ? " ♥" : ""}<br>${infoLine}<br><span style="opacity:.7">${esc(o.address)}</span><br>${links}`;
 }
 
@@ -1190,7 +1253,7 @@ function legend() {
     d.innerHTML = Object.keys(MIX).map(k => `<span title="${MIX_LABEL[k]}"><i ${k === ALL3 ? 'class="all3"' : `style="background:${MIX[k]}"`}></i>${MIX_LABEL[k]}</span>`).join("") +
       `<span title="Объект в избранном — отмечен сердечком (♥ в подписи точки)"><i class="liked"></i>♥ избранное</span>` +
       `<span title="Объявление не прошло отсев по параметрам поиска"><i class="dim"></i>отсеяно</span>` +
-      `<span title="Зона A — красный круг с GeoZone_v1.jpg"><i class="zone"></i>красный круг</span>`;
+      `<span title="${esc(ZONE_TIP.A || "Зона A")}"><i class="zone"></i>${esc(ZONE_SHORT.A || "Зона A")}</span>`;
     L.DomEvent.disableClickPropagation(d);
     return d;
   };
@@ -4562,12 +4625,13 @@ function renderLanDrawerBody() {
     const live = byKeyObj.get(kStr);
     const rooms = (live?.rooms ?? pr.rooms);
     const area = (live?.area ?? pr.area);
+    const plot_area = (live?.plot_area ?? pr.plot_area);
+    const property_type = (live?.property_type || pr.property_type || "flat");
     const price = (live?.price ?? pr.price);
     const addr = live?.address || pr.address || live?.p?.title || pr.title || kStr;
     const url = (live?.items?.find(x => x.url)?.url) || pr.url || "";
     const noteTxt = pr.note || live?.note || (live?.imported_notes?.[0]?.text) || "";
-    const rLbl = rooms === 0 ? "студия" : (rooms != null ? `${rooms}-к` : "");
-    const facts = [rLbl, area != null ? `${area} м²` : "", price ? `${fmt(price)} ₽` : ""].filter(Boolean).join(" · ");
+    const facts = objTitle({ property_type, rooms, area, plot_area, price }, { includePrice: true });
     return `<div class="lh-obj" data-lh-id="${it.id}" data-lh-obj="${esc(kStr)}">
       <div class="lh-obj-main" title="Перейти к этой карточке в подборке">
         <div class="lh-obj-top"><i class="sdot ${esc(pr.source)}"></i><b>${esc(facts || SRC[pr.source] || pr.source)}</b></div>
@@ -4762,8 +4826,7 @@ async function navigateFromHistoryItem(it, { cat = null, singleKey = null } = {}
 
 function spotBrief(s) {
   if (!s) return "";
-  const r = s.rooms === 0 ? "студия" : s.rooms != null ? `${s.rooms}-к` : "";
-  return [r, s.area != null && `${s.area} м²`, s.price && `${fmt(s.price)} ₽`, s.address].filter(Boolean).join(", ");
+  return [objTitle(s, { includePrice: true }), s.address].filter(Boolean).join(", ");
 }
 
 function findObjectByMemberKeys(memberKeys) {
@@ -6474,7 +6537,15 @@ function impSnapshotCard(c) {
   const mediaHtml = imgUrl
     ? `<div class="media"><img src="${esc(imgUrl)}" loading="lazy" alt="" onerror="this.parentNode.classList.add('noimg');this.remove()">`
     : `<div class="media noimg" title="Фото не сохранено">`;
-  const rooms = c.rooms === 0 ? "студия" : c.rooms ?? "—";
+  const pt = c.property_type || "flat";
+  const rooms = c.rooms === 0 ? "студия" : (c.rooms ?? "—");
+  const isLand = pt === "land";
+  const ppmTxt = isLand ? (c.plot_area && c.price ? `${fmt(c.price / c.plot_area)} ₽/сот.` : "—") : `${fmt(c.price_m2)} ₽/м²`;
+  const factsHtml = isLand
+    ? `<div class="fact"><b>Участок</b><span>земля</span></div><div class="fact"><b>${fmtSot(c.plot_area)}</b><span>соток</span></div>`
+    : pt !== "flat"
+      ? `<div class="fact"><b>${esc(propLabel(pt))}</b><span>${c.plot_area != null ? `уч. ${fmtSot(c.plot_area)} сот.` : "объект"}</span></div><div class="fact"><b>${c.area ?? "—"}</b><span>м² общая</span></div><div class="fact"><b>${c.floors ?? "—"}</b><span>этажей</span></div>`
+      : `<div class="fact"><b>${rooms}</b><span>${c.rooms === 0 ? "" : "комнат"}</span></div><div class="fact"><b>${c.area ?? "—"}</b><span>м² общая</span></div><div class="fact"><b>${c.floor ?? "?"}<small>/${c.floors ?? "?"}</small></b><span>этаж</span></div>`;
   const offersHtml = `<div class="offers">${(c.items || []).map(i => `<a class="offer ${i.active ? "" : "gone"}" href="${esc(i.url || "#")}" target="_blank" rel="noopener" title="${esc(i.stale_reason || "Открыть на сайте и проверить вручную")}">
     <i class="sdot ${i.source}"></i><span>${SRC[i.source] || i.source}</span>
     <span><b>${fmt(i.price)} ₽</b></span>${ICON.ext}</a>`).join("")}</div>`;
@@ -6488,13 +6559,11 @@ function impSnapshotCard(c) {
       <div class="media-top"><span class="left"><span class="pill zone-${esc(c.zone || "B")}">${ZONE_SHORT[c.zone] || c.zone || "—"}</span>
         ${c.is_stale ? '<span class="pill stale-pill">неактуально</span>' : ""}</span></div>
       <div class="media-bottom"><div><div class="price">${fmt(c.price)} ₽</div>
-        <div class="ppm">${fmt(c.price_m2)} ₽/м²</div></div></div>
+        <div class="ppm">${ppmTxt}</div></div></div>
     </div>
     <div class="body">
       <div class="facts">
-        <div class="fact"><b>${rooms}</b><span>${c.rooms === 0 ? "" : "комнат"}</span></div>
-        <div class="fact"><b>${c.area ?? "—"}</b><span>м² общая</span></div>
-        <div class="fact"><b>${c.floor ?? "?"}<small>/${c.floors ?? "?"}</small></b><span>этаж</span></div>
+        ${factsHtml}
       </div>
       <div class="addr">${ICON.pin}<span>${esc(c.address || "адрес не указан")}</span></div>
       ${c.stale_reason ? `<div class="stale-reason">${esc(c.stale_reason)}</div>` : ""}
@@ -6517,9 +6586,9 @@ function openSnapshotModal(c) {
     <div class="m-head">
       <div class="m-img">${imgUrl ? `<img src="${esc(imgUrl)}" alt="">` : ""}</div>
       <div class="m-info">
-        <div class="m-title">${c.rooms === 0 ? "Студия" : `${c.rooms ?? "—"}-комнатная`}, ${c.area ?? "—"} м², этаж ${c.floor ?? "?"} из ${c.floors ?? "?"}</div>
+        <div class="m-title">${esc(objTitle(c, { full: true }))}</div>
         <div class="addr">${ICON.pin}<span>${esc(c.address || "адрес не указан")}</span></div>
-        <div class="m-price">${fmt(c.price)} ₽ <span class="meta">${fmt(c.price_m2)} ₽/м²</span></div>
+        <div class="m-price">${fmt(c.price)} ₽ <span class="meta">${(c.property_type === "land") ? (c.plot_area && c.price ? `${fmt(c.price / c.plot_area)} ₽/сот.` : "—") : `${fmt(c.price_m2)} ₽/м²`}</span></div>
         ${c.stale_reason ? `<div class="stale-reason modal-ver">${ICON.warn}<div><b>Почему считается неактуальной:</b> ${esc(c.stale_reason)}</div></div>` : ""}
         <div class="offers">${(c.items || []).map(i => `<a class="offer ${i.active ? "" : "gone"}" href="${esc(i.url || "#")}" target="_blank" rel="noopener">
           <i class="sdot ${i.source}"></i><span>${SRC[i.source] || i.source}</span><span><b>${fmt(i.price)} ₽</b></span>${ICON.ext}</a>`).join("")}</div>

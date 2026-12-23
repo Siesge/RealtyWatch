@@ -292,7 +292,7 @@ def current_lan_app_version() -> str:
 
         return updater.current_app_version()
     except Exception:
-        return "1.9.1"
+        return "1.9.2"
 
 
 def _raw_win32_adapters() -> list[dict]:
@@ -1597,7 +1597,8 @@ class LanService:
 
         for src, sid in clean:
             row = con.execute(
-                "SELECT object_id, source, source_id, url, title, address, rooms, area, price "
+                "SELECT object_id, source, source_id, url, title, address, "
+                "COALESCE(property_type, 'flat') AS property_type, rooms, area, plot_area, price "
                 "FROM listings WHERE source=? AND source_id=?",
                 (src, sid),
             ).fetchone()
@@ -6888,11 +6889,24 @@ class LanService:
                 prev_items = svc._build_preview_items(con, keys, summary_hint=sum_obj)
             finally:
                 con.close()
-            det_parts = [
-                f"{sum_obj['rooms']}-к" if sum_obj.get("rooms") else ("студия" if sum_obj.get("rooms") == 0 else ""),
-                f"{sum_obj['area']} м²" if sum_obj.get("area") else "",
-                sum_obj.get("address") or sum_obj.get("title") or "",
-            ]
+            pt_s = str(sum_obj.get("property_type") or "flat").strip().lower()
+            pt_lbl = {"house": "Дом", "townhouse": "Таунхаус", "dacha": "Дача", "land": "Участок"}.get(pt_s, "")
+            if pt_s == "land":
+                det_parts = [
+                    "Участок",
+                    f"{sum_obj['plot_area']} сот." if sum_obj.get("plot_area") else "",
+                    sum_obj.get("address") or sum_obj.get("title") or "",
+                ]
+            else:
+                rm_s = sum_obj.get("rooms")
+                rm_txt = f"{rm_s}-к" if rm_s else ("студия" if rm_s == 0 else "")
+                det_parts = [
+                    pt_lbl,
+                    rm_txt,
+                    f"{sum_obj['area']} м²" if sum_obj.get("area") else "",
+                    f"уч. {sum_obj['plot_area']} сот." if sum_obj.get("plot_area") else "",
+                    sum_obj.get("address") or sum_obj.get("title") or "",
+                ]
             svc._record_history(
                 kind="spotlight",
                 peer_id=peer["device_id"],

@@ -22,6 +22,35 @@ def _mean(xs):
     return round(sum(xs) / len(xs)) if xs else None
 
 
+def group_key(property_type, rooms):
+    """Ключ сегмента рынка для динамического среза и графиков (совместим с любыми типами и комнатностями)."""
+    pt = str(property_type or "flat").strip().lower()
+    if pt == "flat":
+        if rooms is None or rooms == "":
+            return "flat:other"
+        try:
+            rn = int(rooms)
+        except (TypeError, ValueError):
+            return "flat:other"
+        if rn == 0:
+            return "flat:0"
+        if 1 <= rn <= 4:
+            return f"flat:{rn}"
+        if rn >= 5:
+            return "flat:5+"
+        return "flat:other"
+    if pt in ("house", "townhouse", "dacha", "land"):
+        return pt
+    return "other"
+
+
+def _med_float(xs):
+    if not xs:
+        return None
+    v = statistics.median(xs)
+    return round(float(v), 2) if v % 1 else int(round(v))
+
+
 def _objects(rows):
     """Объявления → объекты: цена объекта — минимальная из его активных подходящих объявлений."""
     objs = defaultdict(list)
@@ -31,9 +60,25 @@ def _objects(rows):
     for items in objs.values():
         best = min(items, key=lambda r: r["price"] or 10**12)
         head = next((r for r in items if r.get("manual_primary")), best)
-        out.append({"price": best["price"], "area": head["area"], "rooms": head["rooms"], "zone": head["zone"],
-                    "ppm": best["price"] / head["area"] if best["price"] and head["area"] else None,
-                    "sources": {r["source"] for r in items}})
+        pt = str(head.get("property_type") or best.get("property_type") or "flat").strip().lower() or "flat"
+        plot_area = head.get("plot_area")
+        if plot_area is None:
+            plot_area = next((r.get("plot_area") for r in items if r.get("plot_area") is not None), None)
+        area = head["area"]
+        ppm = best["price"] / area if (pt != "land" and best["price"] and area) else None
+        pps = best["price"] / plot_area if (best["price"] and plot_area) else None
+        out.append({
+            "price": best["price"],
+            "area": area,
+            "plot_area": plot_area,
+            "property_type": pt,
+            "rooms": head["rooms"],
+            "group": group_key(pt, head["rooms"]),
+            "zone": head["zone"],
+            "ppm": ppm,
+            "pps": pps,
+            "sources": {r["source"] for r in items},
+        })
     return out
 
 
@@ -44,23 +89,36 @@ def _stats(objs):
             "median_ppm": _med(ppm), "mean_ppm": _mean(ppm), "median_area": _med([o["area"] for o in objs if o["area"]])}
 
 
+def _group_stats(objs):
+    st = _stats(objs)
+    plots = [o["plot_area"] for o in objs if o.get("plot_area")]
+    pps = [o["pps"] for o in objs if o.get("pps")]
+    st["median_plot_area"] = _med_float(plots)
+    st["median_pps"] = _med(pps)
+    return st
+
+
 def _part(objs):
-    """Срез по набору объектов: всё вместе, по комнатности, по сайтам, на нескольких сайтах."""
+    """Срез по набору объектов: всё вместе, по комнатности (legacy), по динамическим группам, по сайтам, на нескольких сайтах."""
+    by_g = defaultdict(list)
+    for o in objs:
+        by_g[o["group"]].append(o)
     return {"all": _stats(objs),
-            "rooms": {str(k): _stats([o for o in objs if o["rooms"] == k]) for k in ROOMS},
+            "rooms": {str(k): _stats([o for o in objs if o["property_type"] == "flat" and o["rooms"] == k]) for k in ROOMS},
+            "groups": {gk: _group_stats(gobjs) for gk, gobjs in sorted(by_g.items())},
             "sources": {s: sum(1 for o in objs if s in o["sources"]) for s in ("cian", "avito", "yandex")},
             "multi": sum(1 for o in objs if len(o["sources"]) > 1)}
 
 
 def compute(rows, events=None, events_a=None):
-    """Сводка по подходящим (не отсеянным) активным объявлениям; «Ялта» — зоны A и B.
-    a — то же только внутри круга (зона A): для режима дашборда «только внутри круга»."""
+    """Сводка по подходящим (не отсеянным) активным объявлениям; «city» — зоны A и B.
+    a — то же только внутри зоны A: для режима дашборда «только зона A»."""
     objs = _objects(rows)
     city = [o for o in objs if o["zone"] in ("A", "B")]
     part = _part(city)
     data = {"city": part["all"], "all": _stats(objs),
             "zones": {z: _stats([o for o in objs if o["zone"] == z]) for z in ZONES},
-            "rooms": part["rooms"], "sources": part["sources"], "multi": part["multi"],
+            "rooms": part["rooms"], "groups": part["groups"], "sources": part["sources"], "multi": part["multi"],
             "a": _part([o for o in objs if o["zone"] == "A"])}
     if events is not None:
         data["events"] = events
@@ -87,8 +145,8 @@ def snapshot(con, run_id=None):
     ensure_snapshots_fresh(con)
     ts = db.now()
     rows = [dict(r) for r in con.execute(
-        "SELECT source, source_id, object_id, price, area, rooms, zone FROM listings "
-        "WHERE active=1 AND excluded IS NULL AND COALESCE(imported_only, 0)=0")]
+        "SELECT source, source_id, object_id, price, area, plot_area, COALESCE(property_type, 'flat') AS property_type, rooms, zone "
+        "FROM listings WHERE active=1 AND excluded IS NULL AND COALESCE(imported_only, 0)=0")]
     _, primaries = dedupe.active_manual_merges(con)
     if primaries:
         for r in rows:
@@ -141,7 +199,12 @@ def backfill(con):
         _write_snapshots(con, [(t, None) for t in ends])
     else:
         last = con.execute("SELECT data FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
-        if '"a":' not in last["data"]:  # снимки до появления среза «внутри круга» — пересобрать
+        if (
+            last
+            and last["data"]
+            and ('"a":' not in last["data"] or '"groups":' not in last["data"])
+            and con.execute("SELECT 1 FROM listings LIMIT 1").fetchone()
+        ):  # старые снимки без зоны A или групп типов — пересобрать
             rebuild_snapshots(con)
     merge_launches(con)  # история, снятая по снимку на каждый сайт, сводится к одной точке на запуск
 
@@ -150,9 +213,10 @@ class _StatBucket:
     """Поддерживает статистику среза с ленивой синхронизацией и кэшированием неизменных снимков."""
 
     __slots__ = ("count", "sum_price", "_p", "_ppm", "_a", "_add_p", "_add_ppm", "_add_a",
-                 "_rem_p", "_rem_ppm", "_rem_a", "_dirty", "_cache")
+                 "_rem_p", "_rem_ppm", "_rem_a", "_dirty", "_cache",
+                 "_plot", "_pps", "_add_plot", "_add_pps", "_rem_plot", "_rem_pps", "_with_plot")
 
-    def __init__(self):
+    def __init__(self, with_plot=False):
         self.count = 0
         self.sum_price = 0
         self._p = []
@@ -164,10 +228,17 @@ class _StatBucket:
         self._rem_p = []
         self._rem_ppm = []
         self._rem_a = []
+        self._with_plot = with_plot
+        self._plot = []
+        self._pps = []
+        self._add_plot = []
+        self._add_pps = []
+        self._rem_plot = []
+        self._rem_pps = []
         self._dirty = False
         self._cache = None
 
-    def add(self, price, ppm, area):
+    def add(self, price, ppm, area, plot_area=None, pps=None):
         self.count += 1
         self._dirty = True
         self._cache = None
@@ -178,8 +249,13 @@ class _StatBucket:
             self._add_ppm.append(ppm)
         if area:
             self._add_a.append(area)
+        if self._with_plot:
+            if plot_area:
+                self._add_plot.append(plot_area)
+            if pps:
+                self._add_pps.append(pps)
 
-    def remove(self, price, ppm, area):
+    def remove(self, price, ppm, area, plot_area=None, pps=None):
         self.count -= 1
         self._dirty = True
         self._cache = None
@@ -190,6 +266,11 @@ class _StatBucket:
             self._rem_ppm.append(ppm)
         if area:
             self._rem_a.append(area)
+        if self._with_plot:
+            if plot_area:
+                self._rem_plot.append(plot_area)
+            if pps:
+                self._rem_pps.append(pps)
 
     @staticmethod
     def _sync(arr, adds, rems):
@@ -252,6 +333,15 @@ class _StatBucket:
         m = n >> 1
         return round(xs[m] if n & 1 else (xs[m - 1] + xs[m]) / 2)
 
+    @staticmethod
+    def _med_sorted_float(xs):
+        n = len(xs)
+        if not n:
+            return None
+        m = n >> 1
+        v = xs[m] if n & 1 else (xs[m - 1] + xs[m]) / 2
+        return round(float(v), 2) if v % 1 else int(round(v))
+
     def dump(self):
         if self._cache is not None:
             return self._cache
@@ -259,10 +349,13 @@ class _StatBucket:
             self._p = self._sync(self._p, self._add_p, self._rem_p)
             self._ppm = self._sync(self._ppm, self._add_ppm, self._rem_ppm)
             self._a = self._sync(self._a, self._add_a, self._rem_a)
+            if self._with_plot:
+                self._plot = self._sync(self._plot, self._add_plot, self._rem_plot)
+                self._pps = self._sync(self._pps, self._add_pps, self._rem_pps)
             self._dirty = False
         np = len(self._p)
         npm = len(self._ppm)
-        self._cache = {
+        res = {
             "count": self.count,
             "median_price": self._med_sorted(self._p),
             "mean_price": round(self.sum_price / np) if np else None,
@@ -270,30 +363,46 @@ class _StatBucket:
             "mean_ppm": round(sum(self._ppm) / npm) if npm else None,
             "median_area": self._med_sorted(self._a),
         }
+        if self._with_plot:
+            res["median_plot_area"] = self._med_sorted_float(self._plot)
+            res["median_pps"] = self._med_sorted(self._pps)
+        self._cache = res
         return self._cache
 
 
-def _apply_bucket_delta(state, sign, b_all, b_city, b_z, b_city_r, b_zA_r, city_src, a_src, city_multi, a_multi):
-    price, ppm, area, rooms, zone, srcs = state
-    fn = b_all.add if sign > 0 else b_all.remove
-    fn(price, ppm, area)
+def _apply_bucket_delta(state, sign, b_all, b_city, b_z, b_city_r, b_zA_r, b_city_g, b_zA_g, city_src, a_src, city_multi, a_multi):
+    price, ppm, area, plot_area, pps, pt, rooms, gkey, zone, srcs = state
+    is_add = sign > 0
+    (b_all.add if is_add else b_all.remove)(price, ppm, area)
     zb = b_z.get(zone)
     if zb is not None:
-        (zb.add if sign > 0 else zb.remove)(price, ppm, area)
+        (zb.add if is_add else zb.remove)(price, ppm, area)
     if zone == "A" or zone == "B":
-        (b_city.add if sign > 0 else b_city.remove)(price, ppm, area)
-        rb = b_city_r.get(rooms)
-        if rb is not None:
-            (rb.add if sign > 0 else rb.remove)(price, ppm, area)
+        (b_city.add if is_add else b_city.remove)(price, ppm, area)
+        if pt == "flat":
+            rb = b_city_r.get(rooms)
+            if rb is not None:
+                (rb.add if is_add else rb.remove)(price, ppm, area)
+        gb = b_city_g.get(gkey)
+        if gb is None:
+            gb = _StatBucket(with_plot=True)
+            b_city_g[gkey] = gb
+        (gb.add if is_add else gb.remove)(price, ppm, area, plot_area, pps)
         for s in srcs:
             if s in city_src:
                 city_src[s] += sign
         if len(srcs) > 1:
             city_multi += sign
     if zone == "A":
-        rb_a = b_zA_r.get(rooms)
-        if rb_a is not None:
-            (rb_a.add if sign > 0 else rb_a.remove)(price, ppm, area)
+        if pt == "flat":
+            rb_a = b_zA_r.get(rooms)
+            if rb_a is not None:
+                (rb_a.add if is_add else rb_a.remove)(price, ppm, area)
+        gb_a = b_zA_g.get(gkey)
+        if gb_a is None:
+            gb_a = _StatBucket(with_plot=True)
+            b_zA_g[gkey] = gb_a
+        (gb_a.add if is_add else gb_a.remove)(price, ppm, area, plot_area, pps)
         for s in srcs:
             if s in a_src:
                 a_src[s] += sign
@@ -328,8 +437,8 @@ def _write_snapshots(con, points):
         hist[k].sort(key=lambda x: x[0])
 
     obj_items = defaultdict(list)
-    for src, sid, oid_raw, area, rooms, zone, fs_raw, rem_raw in con.execute(
-        "SELECT source, source_id, object_id, area, rooms, zone, first_seen, removed_at "
+    for src, sid, oid_raw, area, plot_area, prop_type, rooms, zone, fs_raw, rem_raw in con.execute(
+        "SELECT source, source_id, object_id, area, plot_area, COALESCE(property_type, 'flat'), rooms, zone, first_seen, removed_at "
         "FROM listings WHERE (excluded IS NULL OR excluded = '') AND COALESCE(imported_only, 0)=0"
     ):
         h = hist.get((src, sid))
@@ -356,14 +465,15 @@ def _write_snapshots(con, points):
         if rem:
             tl.append((rem, _REMOVED))
         oid = oid_raw or f"{src}:{sid}"
-        obj_items[oid].append((src, area, rooms, zone, (src, str(sid)) in primaries, tl))
+        pt = str(prop_type or "flat").strip().lower() or "flat"
+        obj_items[oid].append((src, area, plot_area, pt, rooms, zone, (src, str(sid)) in primaries, tl))
 
     objects = []
     obj_ts_list = []
     obj_pos_list = []
     heap = []
     for items in obj_items.values():
-        ts_set = {ts_e for it in items for ts_e, _ in it[5]}
+        ts_set = {ts_e for it in items for ts_e, _ in it[7]}
         ots = sorted(ts_set)
         oid_idx = len(objects)
         objects.append(items)
@@ -377,6 +487,8 @@ def _write_snapshots(con, points):
     b_z = {z: _StatBucket() for z in ZONES}
     b_city_r = {k: _StatBucket() for k in ROOMS}
     b_zA_r = {k: _StatBucket() for k in ROOMS}
+    b_city_g = {}
+    b_zA_g = {}
     city_src = {"cian": 0, "avito": 0, "yandex": 0}
     a_src = {"cian": 0, "avito": 0, "yandex": 0}
     city_multi = 0
@@ -410,7 +522,7 @@ def _write_snapshots(con, points):
             best_idx = -1
             head_idx = -1
             srcs = []
-            for li, (src, _area, _rooms, _zone, is_prim, tl) in enumerate(items):
+            for li, (src, _area, _plot_area, _pt, _rooms, _zone, is_prim, tl) in enumerate(items):
                 ntl = len(tl)
                 p = lpos[li]
                 while p + 1 < ntl and tl[p + 1][0] <= t:
@@ -435,20 +547,26 @@ def _write_snapshots(con, points):
             else:
                 if head_idx < 0:
                     head_idx = best_idx
-                _, area, rooms, zone, _, _ = items[head_idx]
-                ppm = best_price / area if best_price and area else None
-                new_state = (best_price, ppm, area, rooms, zone, frozenset(srcs))
+                _, area, plot_area, pt, rooms, zone, _, _ = items[head_idx]
+                if plot_area is None:
+                    for it_a in items:
+                        if it_a[7][0][0] <= t and it_a[7][lpos[items.index(it_a)]][1] is not _REMOVED and it_a[2] is not None:
+                            plot_area = it_a[2]
+                            break
+                ppm = best_price / area if (pt != "land" and best_price and area) else None
+                pps = best_price / plot_area if (best_price and plot_area) else None
+                new_state = (best_price, ppm, area, plot_area, pps, pt, rooms, group_key(pt, rooms), zone, frozenset(srcs))
 
             old_state = cur_state[oid_idx]
             if new_state == old_state:
                 continue
             if old_state is not None:
                 city_multi, a_multi = _apply_bucket_delta(
-                    old_state, -1, b_all, b_city, b_z, b_city_r, b_zA_r, city_src, a_src, city_multi, a_multi
+                    old_state, -1, b_all, b_city, b_z, b_city_r, b_zA_r, b_city_g, b_zA_g, city_src, a_src, city_multi, a_multi
                 )
             if new_state is not None:
                 city_multi, a_multi = _apply_bucket_delta(
-                    new_state, 1, b_all, b_city, b_z, b_city_r, b_zA_r, city_src, a_src, city_multi, a_multi
+                    new_state, 1, b_all, b_city, b_z, b_city_r, b_zA_r, b_city_g, b_zA_g, city_src, a_src, city_multi, a_multi
                 )
             cur_state[oid_idx] = new_state
 
@@ -472,11 +590,13 @@ def _write_snapshots(con, points):
                 "all": b_all.dump(),
                 "zones": {z: b_z[z].dump() for z in ZONES},
                 "rooms": {str(k): b_city_r[k].dump() for k in ROOMS},
+                "groups": {gk: b_city_g[gk].dump() for gk in sorted(b_city_g) if b_city_g[gk].count},
                 "sources": dict(city_src),
                 "multi": city_multi,
                 "a": {
                     "all": b_z["A"].dump(),
                     "rooms": {str(k): b_zA_r[k].dump() for k in ROOMS},
+                    "groups": {gk: b_zA_g[gk].dump() for gk in sorted(b_zA_g) if b_zA_g[gk].count},
                     "sources": dict(a_src),
                     "multi": a_multi,
                 },
@@ -540,8 +660,12 @@ def mark_snapshots_dirty(con):
 
 
 def ensure_snapshots_fresh(con):
-    """Синхронизирует отложенные снимки, если они помечены устаревшими."""
+    """Синхронизирует отложенные снимки, если они помечены устаревшими или созданы до схемы с groups (v1.9.2)."""
     if con.execute("SELECT 1 FROM meta WHERE key='snapshots_dirty'").fetchone():
+        rebuild_snapshots(con)
+        return
+    last = con.execute("SELECT data FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
+    if last and last["data"] and '"groups":' not in last["data"] and con.execute("SELECT 1 FROM listings LIMIT 1").fetchone():
         rebuild_snapshots(con)
 
 
@@ -603,7 +727,8 @@ def last_update(con):
 def changes(con, days=7, include_baseline=False, hours=None, last=False):
     """События рынка за период: последние `days` дней, последние `hours` часов или (last=True)
     найденные последним законченным сбором каждого сайта."""
-    q = """SELECT e.*, l.object_id, l.title, l.url, l.address, l.zone, l.rooms, l.area, l.floor, l.floors, l.price AS price_now,
+    q = """SELECT e.*, l.object_id, l.title, l.url, l.address, l.zone, COALESCE(l.property_type, 'flat') AS property_type,
+                  l.rooms, l.area, l.plot_area, l.floor, l.floors, l.price AS price_now,
                   l.active, l.removed_reason, l.excluded, l.photo
            FROM events e JOIN listings l ON l.source=e.source AND l.source_id=e.source_id WHERE """
     if last:
