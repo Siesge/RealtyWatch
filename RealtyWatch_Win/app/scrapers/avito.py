@@ -13,15 +13,66 @@
 import json
 import math
 import re
+from functools import lru_cache
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import lxml.html
 
-from .. import captcha, rules
+from .. import captcha, geo, geo_catalog, rules
 from ..net import Blocked, IpBanned
 from .base import Scraper, to_float, to_int
 
 BASE = "https://www.avito.ru"
+FAR_CITY_MARGIN_M = 35_000.0  # не открывать вкладки известных городов дальше 35 км от внешнего контура zone_c
+
+
+@lru_cache(maxsize=1)
+def _avito_city_centers():
+    """Словарь avito_slug -> (lat, lon) для однозначно известных городов из geo_catalog."""
+    out = {}
+    for e in geo_catalog.CATALOG_ENTRIES:
+        if e.get("is_region"):
+            continue
+        c = e.get("center")
+        if not c or len(c) != 2:
+            continue
+        latlon = (float(c[0]), float(c[1]))
+        su = ((e.get("sites") or {}).get("avito") or {}).get("search_url") or ""
+        segs = [p for p in urlsplit(su).path.strip("/").split("/") if p]
+        if segs:
+            out.setdefault(segs[0].lower(), latlon)
+        slug = geo_catalog.avito_slug(e.get("display_name") or "")
+        if slug:
+            out.setdefault(slug.lower(), latlon)
+    return out
+
+
+def _dist_to_boundary_m(lat, lon, rb):
+    """Расстояние (м) от точки до границы zone_c; 0.0 если точка внутри."""
+    if not rb:
+        return 0.0
+    if rb["mode"] == "circle" and rb.get("center"):
+        oc = rb["center"]
+        return max(0.0, geo.haversine_m(lat, lon, float(oc[0]), float(oc[1])) - float(rb.get("radius_m") or 0.0))
+    poly = rb.get("polygon")
+    if rb["mode"] == "polygon" and poly:
+        if geo._in_polygon(lat, lon, poly, rb.get("bbox")):
+            return 0.0
+        cos_lat = max(0.1, math.cos(math.radians(lat)))
+        best = 1e18
+        n = len(poly)
+        for i in range(n):
+            ay, ax = float(poly[i][0]), float(poly[i][1])
+            by, bx = float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1])
+            d = geo._pt_seg_dist_m(
+                0.0, 0.0,
+                (ax - lon) * 111320.0 * cos_lat, (ay - lat) * 110540.0,
+                (bx - lon) * 111320.0 * cos_lat, (by - lat) * 110540.0,
+            )
+            if d < best:
+                best = d
+        return best
+    return 0.0
 
 RENOVATION = {
     "дизайнерский": "design", "евро": "euro", "косметический": "cosmetic", "требует ремонта": "none",
@@ -209,6 +260,35 @@ class Avito(Scraper):
         parts = [p for p in urlsplit(self.site["search_url"]).path.strip("/").split("/") if p]
         return ("/" + parts[0] + "/") if parts else "/"
 
+    @staticmethod
+    def city_slug_from_url(url):
+        if not url:
+            return ""
+        parts = urlsplit(str(url))
+        if parts.netloc and "avito" not in parts.netloc.lower():
+            return ""
+        segs = [p for p in parts.path.strip("/").split("/") if p]
+        return segs[0].lower() if segs else ""
+
+    def should_skip_details(self, item, region=None):
+        """Безопасный пред-фильтр вкладок Авито при поиске по всему субъекту РФ (strict_prefix=False).
+        Пропускает ТОЛЬКО города, однозначно найденные в geo_catalog, чей центр дальше 35 км от zone_c."""
+        if self.site.get("strict_prefix") is not False:
+            return False, None
+        zc = (region or {}).get("zone_c") if isinstance(region, dict) else None
+        rb_c = geo.resolve_boundary(zc)
+        if not rb_c:
+            return False, None
+        slug = self.city_slug_from_url(item.get("url"))
+        if not slug:
+            return False, None
+        center = _avito_city_centers().get(slug)
+        if center is None:
+            return False, None
+        if _dist_to_boundary_m(center[0], center[1], rb_c) > FAR_CITY_MARGIN_M:
+            return True, slug
+        return False, None
+
     def _get_item_html(self, item):
         """Страница объявления — в новой вкладке кликом по его карточке в выдаче, как человек;
         если карточки на открытой странице нет — новая вкладка по адресу."""
@@ -280,7 +360,7 @@ class Avito(Scraper):
             ck.clear()
         page = int(ck.get("page", 1))
         pages = int(ck.get("pages", 1))
-        limit = self.site.get("max_pages", 40)
+        limit = self.site.get("max_pages", 60)
         seen = set(ck.get("seen") or ()) if use_checkpoint else (external_seen if external_seen is not None else set())
         declared = ck.get("declared")
         prefix = self._region_prefix()

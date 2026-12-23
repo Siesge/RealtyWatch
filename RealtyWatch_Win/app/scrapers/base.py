@@ -151,7 +151,11 @@ class Scraper:
                          f"{'—' if declared is None else declared}, собрано уникальных {found}")
         why = None
         if page <= pages:
-            why = f"прочитано {page - 1} из {pages} страниц" + (f" (ограничение {limit} страниц в настройках)" if pages > limit else "")
+            cov_pct = round(100.0 * (page - 1) / pages) if pages else 0
+            why = (
+                f"прочитано {page - 1} из {pages} страниц (~{cov_pct}%)"
+                + (f" — увеличьте «Макс. страниц» (сейчас {limit}) для полного покрытия" if pages > limit else "")
+            )
         elif declared is None:
             why = "сайт не сообщил число объявлений в выдаче"
         elif found == 0 and declared > 0:

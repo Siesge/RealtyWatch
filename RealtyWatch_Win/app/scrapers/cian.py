@@ -438,7 +438,7 @@ class Cian(Scraper):
         """Все страницы одной выдачи по очереди: (страница, всего страниц, заявлено сайтом, объявления).
         first — уже загруженная первая страница (объявления, заявлено сайтом). После последней страницы
         в self.last_pages — (следующая страница, всего страниц, ограничение) для finish()."""
-        page, limit = max(1, int(start_page)), self.site.get("max_pages", 40)
+        page, limit = max(1, int(start_page)), self.site.get("max_pages", 80)
         offers, total = first
         pages = self._count(total)
         if page > pages or page > limit:
@@ -610,7 +610,7 @@ class Cian(Scraper):
             self.use_browser = True
             if not ck.get("use_browser"):
                 self.log("HTTP ЦИАН блокировался менее 12 ч назад — сразу открываю браузер")
-        limit = self.site.get("max_pages", 40)
+        limit = self.site.get("max_pages", 80)
         pts = list((self.cfg.get("filters") or {}).get("property_types") or ["flat"])
         want_flat = "flat" in pts
         sub_types = [SUBURBAN_OBJECT_TYPES[p] for p in pts if p in SUBURBAN_OBJECT_TYPES]

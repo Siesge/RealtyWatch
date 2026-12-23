@@ -792,6 +792,25 @@ def search_region_catalog(q: str = Query(""), osm: int = Query(1), limit: int = 
     return {"results": regions.search_catalog(q, include_osm=bool(osm), limit=limit)}
 
 
+def _merge_site_cfg(dst: dict, sn: str, sv: dict) -> None:
+    merged = dict(sv)
+    if "max_pages" in merged and merged["max_pages"] is not None:
+        try:
+            prev_i = int(dst.get("max_pages")) if dst.get("max_pages") not in (None, "") else 0
+        except (TypeError, ValueError):
+            prev_i = 0
+        try:
+            new_i = int(merged["max_pages"])
+        except (TypeError, ValueError):
+            new_i = prev_i
+        merged["max_pages"] = max(1, min(300, max(prev_i, new_i)))
+    dst.update(merged)
+    if "bbox" in merged and not merged.get("bbox"):
+        dst.pop("bbox", None)
+    if sn == "cian" and "regions" in merged and not merged.get("regions"):
+        dst.pop("regions", None)
+
+
 @app.post("/api/regions/resolve")
 def resolve_region_location(body: dict = Body(...)):
     b = body if isinstance(body, dict) else {}
@@ -803,11 +822,7 @@ def resolve_region_location(body: dict = Body(...)):
         cfg["region"] = resolved["region"]
         for sn, sv in (resolved.get("sites") or {}).items():
             if sn in cfg.get("sites", {}) and isinstance(sv, dict):
-                cfg["sites"][sn].update(sv)
-                if "bbox" in sv and not sv.get("bbox"):
-                    cfg["sites"][sn].pop("bbox", None)
-                if sn == "cian" and "regions" in sv and not sv.get("regions"):
-                    cfg["sites"]["cian"].pop("regions", None)
+                _merge_site_cfg(cfg["sites"][sn], sn, sv)
         settings.sync_zone_fields(cfg, prefer="region")
         settings.save(cfg)
         resolved.update(_reclassify(cfg))
@@ -842,11 +857,7 @@ def update_session_full(body: dict = Body(...)):
     if isinstance(b.get("sites"), dict):
         for sn, sv in b["sites"].items():
             if sn in cfg.get("sites", {}) and isinstance(sv, dict):
-                cfg["sites"][sn].update(sv)
-                if "bbox" in sv and not sv.get("bbox"):
-                    cfg["sites"][sn].pop("bbox", None)
-                if sn == "cian" and "regions" in sv and not sv.get("regions"):
-                    cfg["sites"]["cian"].pop("regions", None)
+                _merge_site_cfg(cfg["sites"][sn], sn, sv)
     settings.save(cfg)
 
     try:

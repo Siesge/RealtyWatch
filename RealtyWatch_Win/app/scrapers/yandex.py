@@ -59,6 +59,9 @@ class Yandex(Scraper):
     name = "yandex"
     label = "Яндекс"
     MAX_SPLIT_DEPTH = 12
+    MIN_PRICE_SPAN = 50_000   # Яндекс нечётко расширяет узкие priceMin/priceMax — мельче 50 тыс. ₽ дробить бессмысленно
+    MIN_PRICE_REL = 0.01      # минимум 1% от верхней границы окна
+    PLATEAU_RATIO = 0.98      # если totalItems после деления не падает ниже 98% родительского — это плато
 
     def is_blocked(self, html, url):
         return "showcaptcha" in (url or "") or "smartcaptcha" in (html or "")[:20000].lower()
@@ -184,7 +187,7 @@ class Yandex(Scraper):
         f = self.cfg["filters"]
         root_lo = int(f["price_min"]) if f.get("price_min") is not None else 0
         root_hi = int(f["price_max"]) if f.get("price_max") is not None else 500_000_000
-        limit = self.site.get("max_pages", 40)
+        limit = self.site.get("max_pages", 80)
 
         sig_params = list(inspect.signature(self._load).parameters.values())
         accepts_bounds = (
@@ -213,6 +216,27 @@ class Yandex(Scraper):
         truncated_by_limit = bool(ck.get("truncated_by_limit", False))
         last_single_pages = int(ck.get("last_single_pages", pages))
         prev_ratio = (done_steps / planned_steps) if (split_active and planned_steps > 0 and done_steps <= planned_steps) else 0.0
+        range_meta = dict(ck.get("range_meta") or {})
+
+        def _rkey(a, b):
+            return f"{a}:{b}"
+
+        def _save_ck(next_q, **extra):
+            if not use_checkpoint:
+                return
+            self.save_checkpoint(
+                ranges=next_q,
+                range_meta=range_meta,
+                split_active=extra.get("split_active", split_active),
+                index=extra.get("index", index),
+                pages=extra.get("pages", pages),
+                total=total,
+                done_steps=done_steps,
+                planned_steps=planned_steps,
+                truncated_by_limit=truncated_by_limit,
+                last_single_pages=last_single_pages,
+                ids=sorted(ids),
+            )
 
         if done_steps > 0 and queue:
             if not split_active:
@@ -225,6 +249,7 @@ class Yandex(Scraper):
 
         while queue:
             lo, hi, depth = queue[0]
+            rmeta = range_meta.get(_rkey(lo, hi)) or {}
             range_lbl = f"[{lo:,}–{hi:,} ₽] ".replace(",", " ") if split_active else ""
             prefetched = None
             if index == 0:
@@ -239,27 +264,71 @@ class Yandex(Scraper):
                     if not offers and not r_pages:
                         done_steps += 1
                         queue.pop(0)
+                        range_meta.pop(_rkey(lo, hi), None)
                         pages = 1
-                        if not queue:
-                            planned_steps = done_steps
-                        else:
-                            planned_steps = max(planned_steps, done_steps + len(queue))
+                        planned_steps = done_steps if not queue else max(planned_steps, done_steps + len(queue))
                         prev_ratio = max(prev_ratio, done_steps / max(1, planned_steps))
                         self.progress(page=min(done_steps, planned_steps), pages=max(1, planned_steps), total=total)
                         self.log(f"{range_lbl}объявлений нет")
-                        self.save_checkpoint(
-                            ranges=queue, split_active=True, index=0, pages=1, total=total,
-                            done_steps=done_steps, planned_steps=planned_steps,
-                            truncated_by_limit=truncated_by_limit, last_single_pages=last_single_pages,
-                            ids=sorted(ids),
-                        )
+                        _save_ck(queue, split_active=True, index=0, pages=1)
                         if queue:
                             self.wait()
                         continue
                     pages = r_pages or 1
 
                 if pages >= PAGE_CAP and (r_total or 0) > ITEM_CAP:
-                    if lo < hi and depth < self.MAX_SPLIT_DEPTH:
+                    prices_p1 = [p for p in (to_int((o.get("price") or {}).get("value")) for o in offers) if p]
+                    all_out = split_active and bool(prices_p1) and all(p < lo or p > hi for p in prices_p1)
+                    span_cur = max(1, hi - lo)
+                    dev_tol = max(self.MIN_PRICE_SPAN, span_cur)
+                    out_exact = sum(1 for p in prices_p1 if p < lo or p > hi)
+                    out_far = sum(1 for p in prices_p1 if p < lo - dev_tol or p > hi + dev_tol)
+                    out_strict = sum(1 for p in prices_p1 if p < lo * 0.98 or p > hi * 1.02)
+                    out_wide = sum(1 for p in prices_p1 if p < lo * 0.95 or p > hi * 1.05)
+                    relaxed = split_active and bool(prices_p1) and (
+                        out_strict > len(prices_p1) * 0.5
+                        or out_wide >= max(2, math.ceil(len(prices_p1) * 0.2))
+                        or (out_exact >= max(3, math.ceil(len(prices_p1) * 0.25)) and out_far >= 2)
+                    )
+                    if relaxed or all_out:
+                        for o in offers:
+                            oid = str(o.get("offerId"))
+                            if oid in ids:
+                                continue
+                            pv = to_int((o.get("price") or {}).get("value"))
+                            if pv is not None and (pv < root_lo or pv > root_hi):
+                                continue
+                            ids.add(oid)
+                            if o.get("offerType") == "SELL" and (category != "flat" or o.get("offerCategory") in (None, "APARTMENT")):
+                                yield self._normalize(o, default_pt=category)
+                        p_span = f"{min(prices_p1):,}–{max(prices_p1):,} ₽" if prices_p1 else "—"
+                        self.log(
+                            f"⚠ диапазон {lo:,}–{hi:,} ₽: Яндекс вернул цены вне диапазона ({p_span}), total={r_total} — "
+                            f"пропускаю дальнейшее дробление и иду дальше".replace(",", " ")
+                        )
+                        done_steps += 1
+                        queue.pop(0)
+                        range_meta.pop(_rkey(lo, hi), None)
+                        pages = 1
+                        planned_steps = done_steps if not queue else max(planned_steps, done_steps + len(queue))
+                        prev_ratio = max(prev_ratio, done_steps / max(1, planned_steps))
+                        self.progress(page=min(done_steps, planned_steps), pages=max(1, planned_steps), total=total)
+                        _save_ck(queue, split_active=True, index=0, pages=1)
+                        if queue:
+                            self.wait()
+                        continue
+
+                    parent_total = rmeta.get("parent_total")
+                    prev_streak = int(rmeta.get("plateau_streak") or 0)
+                    if split_active and parent_total and r_total and r_total >= parent_total * self.PLATEAU_RATIO:
+                        streak = prev_streak + 1
+                    else:
+                        streak = 0
+                    min_span = max(self.MIN_PRICE_SPAN, int(hi * self.MIN_PRICE_REL))
+                    span_narrow = split_active and (hi - lo) < min_span
+                    plateau_hit = split_active and streak >= 2
+
+                    if lo < hi and depth < self.MAX_SPLIT_DEPTH and not span_narrow and not plateau_hit:
                         for o in offers:
                             oid = str(o.get("offerId"))
                             if oid in ids:
@@ -270,6 +339,10 @@ class Yandex(Scraper):
                         mid = (lo + hi) // 2
                         was_split = split_active
                         split_active = True
+                        range_meta.pop(_rkey(lo, hi), None)
+                        child_meta = {"parent_total": r_total, "plateau_streak": streak}
+                        range_meta[_rkey(lo, mid)] = dict(child_meta)
+                        range_meta[_rkey(mid + 1, hi)] = dict(child_meta)
                         queue = [[lo, mid, depth + 1], [mid + 1, hi, depth + 1]] + queue[1:]
                         done_steps += 1
                         if not was_split:
@@ -283,20 +356,20 @@ class Yandex(Scraper):
                             f"диапазон {lo:,}–{hi:,} ₽: заявлено {r_total} объявлений (потолок {PAGE_CAP} стр. / {ITEM_CAP} шт.) — "
                             f"делю на {lo:,}–{mid:,} и {mid + 1:,}–{hi:,} ₽".replace(",", " ")
                         )
-                        self.save_checkpoint(
-                            ranges=queue, split_active=True, index=0, pages=1, total=total,
-                            done_steps=done_steps, planned_steps=planned_steps,
-                            truncated_by_limit=truncated_by_limit, last_single_pages=last_single_pages,
-                            ids=sorted(ids),
-                        )
+                        _save_ck(queue, split_active=True, index=0, pages=1)
                         self.wait()
                         continue
+                    stop_why = (
+                        f"ширина окна < {min_span:,} ₽" if span_narrow
+                        else ("плато totalItems (2 деления подряд без снижения)" if plateau_hit else "максимальная глубина дробления")
+                    )
                     self.log(
-                        f"⚠ диапазон {lo:,}–{hi:,} ₽ содержит {r_total} объявлений, но дальше дробить нельзя — "
+                        f"⚠ диапазон {lo:,}–{hi:,} ₽ содержит {r_total} объявлений, но дальше дробить нельзя ({stop_why}) — "
                         f"читаю доступные {min(pages, limit)} стр.".replace(",", " ")
                     )
                 prefetched = (offers, pager)
 
+            stale_pages = 0
             while index < pages and index < limit:
                 if prefetched is not None:
                     offers, pager = prefetched
@@ -331,38 +404,41 @@ class Yandex(Scraper):
                     prev_ratio = max(prev_ratio, prog_page / max(1, planned_steps))
                 self.progress(page=prog_page, pages=max(1, planned_steps), total=total)
                 self.log(f"{range_lbl}страница {index + 1}/{pages}: {len(offers)} объявлений")
+                new_in_page = 0
                 for o in offers:
                     oid = str(o.get("offerId"))
                     if oid in ids:
                         continue
                     ids.add(oid)
-                    if o.get("offerType") == "SELL" and o.get("offerCategory") in (None, "APARTMENT"):
-                        yield self._normalize(o)
+                    new_in_page += 1
+                    if o.get("offerType") == "SELL" and (category != "flat" or o.get("offerCategory") in (None, "APARTMENT")):
+                        yield self._normalize(o, default_pt=category)
+                if split_active and index >= 1 and offers:
+                    stale_pages = (stale_pages + 1) if new_in_page == 0 else 0
+                stale_stop = split_active and stale_pages >= 2
+                if stale_stop:
+                    self.log(f"{range_lbl}страница {index + 1}/{pages}: все объявления уже собраны — завершаю диапазон")
                 index += 1
-                is_range_done = not (index < pages and index < limit)
+                is_range_done = stale_stop or not (index < pages and index < limit)
                 if is_range_done:
-                    if index < pages:
+                    if not stale_stop and index < pages:
                         truncated_by_limit = True
                     last_single_pages = pages
+                    range_meta.pop(_rkey(lo, hi), None)
                     next_queue = queue[1:]
-                    self.save_checkpoint(
-                        ranges=next_queue, split_active=split_active,
-                        index=0 if split_active else index,
-                        pages=1 if split_active else pages,
-                        total=total, done_steps=done_steps, planned_steps=planned_steps,
-                        truncated_by_limit=truncated_by_limit, last_single_pages=last_single_pages,
-                        ids=sorted(ids),
-                    )
+                    _save_ck(next_queue, split_active=split_active,
+                             index=0 if split_active else index,
+                             pages=1 if split_active else pages)
                 else:
-                    self.save_checkpoint(
-                        ranges=queue, split_active=split_active, index=index, pages=pages,
-                        total=total, done_steps=done_steps, planned_steps=planned_steps,
-                        truncated_by_limit=truncated_by_limit, last_single_pages=last_single_pages,
-                        ids=sorted(ids),
-                    )
+                    _save_ck(queue, split_active=split_active, index=index, pages=pages)
+                if stale_stop:
+                    if len(queue) > 1:
+                        self.wait()
+                    break
                 if not is_range_done or len(queue) > 1:
                     self.wait()
             queue.pop(0)
+            range_meta.pop(_rkey(lo, hi), None)
             if split_active:
                 index = 0
                 pages = 1

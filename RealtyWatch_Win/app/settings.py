@@ -85,7 +85,7 @@ DEFAULTS = {
     # Белой даче и «Атлантиде», точность ~50–70 м). polygon — [[lat, lon], ...], если задан.
     "zone": {"name": "Зона (красный круг)", "center": [44.483823, 34.143353], "radius_m": 1035, "polygon": None, "mode": "circle"},
     "sites": {
-        "cian": {"enabled": True, "mode": "auto", "region": 184739, "host": "krym.cian.ru", "delay": [2.5, 6.0], "max_pages": 40},
+        "cian": {"enabled": True, "mode": "auto", "region": 184739, "host": "krym.cian.ru", "delay": [2.5, 6.0], "max_pages": 80},
         "avito": {
             "enabled": True,
             "mode": "auto",
@@ -95,9 +95,9 @@ DEFAULTS = {
             # Авито ограничивает IP при частых запросах: первичная загрузка растягивается на несколько прогонов
             "max_details": 150,
             "delay": [6.0, 10.0], "delay_base": [6.0, 10.0], "max_verify": 20,
-            "max_pages": 40,
+            "max_pages": 60,
         },
-        "yandex": {"enabled": True, "mode": "auto", "region_path": "yalta", "city_rgid": "682310", "delay": [2.5, 6.0], "max_pages": 40},
+        "yandex": {"enabled": True, "mode": "auto", "region_path": "yalta", "city_rgid": "682310", "delay": [2.5, 6.0], "max_pages": 80},
     },
     # window: hidden — окно за пределами экрана (появляется только при капче); visible; headless
     # auto_captcha — пазл-капчу Авито (GeeTest) программа проходит сама, остальные — человек

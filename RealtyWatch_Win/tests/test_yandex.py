@@ -355,6 +355,185 @@ class YandexPaginationSplitTests(Case):
         self.assertEqual(r["declared"], 600)
         self.assertEqual(r["collected"], 500)
 
+    def test_fuzzy_relaxed_price_bounds_stops_bisecting_and_reaches_house(self):
+        """Живая релаксация Яндекса: узкое окно возвращает размытые цены (±250 тыс. ₽) и totalItems=999.
+        Скрапер прекращает дробление без depth=12 и успевает дойти до категории house."""
+        cfg = settings.load()
+        cfg["filters"]["property_types"] = ["flat", "house"]
+        cfg["filters"]["price_min"] = 4_600_000
+        cfg["filters"]["price_max"] = 4_900_000
+        settings.save(cfg)
+
+        flat_reqs = []
+        house_reqs = []
+        logs = []
+
+        house_rows = listings("yandex", 5, seed=321)
+        for i, hr in enumerate(house_rows):
+            hr["source_id"] = str(91_000_000 + i)
+            hr["price"] = 4_750_000
+            hr["property_type"] = "house"
+        house_offers = []
+        for hr in house_rows:
+            ho = yandex_offer(hr)
+            ho["offerCategory"] = "HOUSE"
+            ho["house"] = {"houseType": "HOUSE"}
+            house_offers.append(ho)
+
+        def make_fuzzy_offers(tag):
+            out = []
+            # 10 объявлений по 4.75M + 10 размытых за пределами [4.6M, 4.9M] (4.4M..5.1M)
+            fuzzy_prices = [4_400_000, 4_420_000, 4_450_000, 4_480_000, 4_500_000,
+                            5_000_000, 5_020_000, 5_050_000, 5_080_000, 5_100_000]
+            for i in range(20):
+                row = listings("yandex", 1, seed=500 + i)[0]
+                row["source_id"] = f"70{tag}{i:02d}"
+                row["price"] = 4_750_000 if i < 10 else fuzzy_prices[i - 10]
+                out.append(yandex_offer(row))
+            return out
+
+        class YFuzzy(Yandex):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                orig_log = self.log
+                self.log = lambda m: (logs.append(m), orig_log(m))[1]
+
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def _load(self, index, price_min=None, price_max=None, category="flat"):
+                lo = self.cfg["filters"]["price_min"] if price_min is None else price_min
+                hi = self.cfg["filters"]["price_max"] if price_max is None else price_max
+                if category == "house":
+                    house_reqs.append((lo, hi, index))
+                    return house_offers, {"totalItems": 5, "totalPages": 1}
+                flat_reqs.append((lo, hi, index))
+                return make_fuzzy_offers(len(flat_reqs)), {"totalItems": 999, "totalPages": 25}
+
+        run("yandex", YFuzzy)
+        self.assertLess(len(flat_reqs), 10, f"слишком много запросов по flat: {flat_reqs}")
+        self.assertTrue(all((hi - lo) >= 50_000 for lo, hi, _ in flat_reqs), f"дошло до узкого окна: {flat_reqs}")
+        self.assertTrue(any("⚠" in m and "цены вне диапазона" in m for m in logs), f"нет предупреждения в логе: {logs}")
+        self.assertTrue(house_reqs, "категория house не была запущена")
+
+        c = con()
+        h_cnt = c.execute("SELECT COUNT(*) FROM listings WHERE source='yandex' AND property_type='house'").fetchone()[0]
+        c.close()
+        self.assertEqual(h_cnt, 5)
+
+    def test_plateau_and_stale_pages_stop_splitting_and_avoid_25_duplicate_pages(self):
+        """Плато totalItems (2 деления подряд без снижения) останавливает деление,
+        а stale_pages завершает диапазон после 2 повторных страниц вместо 25."""
+        cfg = settings.load()
+        cfg["filters"]["price_min"] = 8_000_000
+        cfg["filters"]["price_max"] = 12_000_000
+        settings.save(cfg)
+
+        reqs = []
+        logs = []
+        dup_rows = listings("yandex", 20, seed=611)
+        for i, dr in enumerate(dup_rows):
+            dr["source_id"] = str(61_000_000 + i)
+            dr["price"] = 8_200_000 + i * 10_000
+        dup_offers = [yandex_offer(dr) for dr in dup_rows]
+
+        right_rows = listings("yandex", 10, seed=612)
+        for i, rr in enumerate(right_rows):
+            rr["source_id"] = str(62_000_000 + i)
+            rr["price"] = 11_000_000 + i * 20_000
+        right_offers = [yandex_offer(rr) for rr in right_rows]
+
+        class YPlateau(Yandex):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                orig_log = self.log
+                self.log = lambda m: (logs.append(m), orig_log(m))[1]
+
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def _load(self, index, price_min=None, price_max=None):
+                lo = self.cfg["filters"]["price_min"] if price_min is None else price_min
+                hi = self.cfg["filters"]["price_max"] if price_max is None else price_max
+                reqs.append((lo, hi, index))
+                if lo >= 10_000_001:
+                    return right_offers, {"totalItems": 10, "totalPages": 1}
+                if lo >= 9_000_001:
+                    return [], {"totalItems": 0, "totalPages": 0}
+                return dup_offers, {"totalItems": 502, "totalPages": 25}
+
+        run("yandex", YPlateau)
+        left_plateau_reqs = [(lo, hi, idx) for lo, hi, idx in reqs if lo == 8_000_000 and hi == 9_000_000]
+        self.assertEqual([idx for _, _, idx in left_plateau_reqs], [0, 1, 2],
+                         f"ожидалась остановка на 3-й странице из-за дублей, а не 25 стр.: {left_plateau_reqs}")
+        self.assertTrue(any("плато" in m for m in logs), f"нет предупреждения о плато: {logs}")
+        self.assertTrue(any("уже собраны" in m for m in logs), f"нет лога о досрочном завершении stale-диапазона: {logs}")
+
+        c = con()
+        collected_ids = {r[0] for r in c.execute("SELECT source_id FROM listings WHERE source='yandex'")}
+        c.close()
+        self.assertTrue({str(62_000_000 + i) for i in range(10)}.issubset(collected_ids), "правая половина не собралась")
+
+    def test_single_outlier_price_does_not_trigger_relaxed_skip(self):
+        """Одиночное объявление с ценой вне поддиапазона не должно ложно отбрасывать весь поддиапазон."""
+        cfg = settings.load()
+        cfg["filters"]["price_min"] = 8_000_000
+        cfg["filters"]["price_max"] = 14_000_000
+        settings.save(cfg)
+
+        logs = []
+        sub_rows = listings("yandex", 20, seed=711)
+        for i, sr in enumerate(sub_rows):
+            sr["source_id"] = str(71_000_000 + i)
+            sr["price"] = 9_000_000 + i * 50_000
+        sub_rows[0]["price"] = 12_000_000  # одиночный выброс
+        sub_offers_p1 = [yandex_offer(sr) for sr in sub_rows]
+
+        page2_rows = listings("yandex", 5, seed=712)
+        for i, sr in enumerate(page2_rows):
+            sr["source_id"] = str(72_000_000 + i)
+            sr["price"] = 9_100_000 + i * 20_000
+        sub_offers_p2 = [yandex_offer(sr) for sr in page2_rows]
+
+        class YOutlier(Yandex):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                orig_log = self.log
+                self.log = lambda m: (logs.append(m), orig_log(m))[1]
+
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def _load(self, index, price_min=None, price_max=None):
+                lo = self.cfg["filters"]["price_min"] if price_min is None else price_min
+                hi = self.cfg["filters"]["price_max"] if price_max is None else price_max
+                if (lo, hi) == (8_000_000, 14_000_000):
+                    return sub_offers_p1, {"totalItems": 600, "totalPages": 25}
+                if (lo, hi) == (8_000_000, 11_000_000):
+                    if index == 0:
+                        return sub_offers_p1, {"totalItems": 520, "totalPages": 25}
+                    if index == 1:
+                        return sub_offers_p2, {"totalItems": 25, "totalPages": 2}
+                    return [], {"totalItems": 0, "totalPages": 0}
+                return [], {"totalItems": 0, "totalPages": 0}
+
+        # На первом делении [8M, 11M] получает totalItems=520 (не плато: 520 < 600*0.98) с 1 выбросом -> делит дальше, а не пропускает
+        run("yandex", YOutlier)
+        self.assertFalse(any("цены вне диапазона" in m for m in logs), f"одиночный выброс вызвал ложный пропуск: {logs}")
+        c = con()
+        cnt = c.execute("SELECT COUNT(*) FROM listings WHERE source='yandex'").fetchone()[0]
+        c.close()
+        self.assertEqual(cnt, 20)
+
 
 class YandexBboxTests(Case):
     def test_optional_bbox_in_page_url_and_backward_compat(self):

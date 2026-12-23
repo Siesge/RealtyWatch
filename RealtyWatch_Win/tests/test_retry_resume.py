@@ -619,5 +619,62 @@ class RetryAndResumeBrowserUITests(Case):
         self.assertEqual(js_errors, [], f"ошибки JS в браузере: {js_errors}")
 
 
+class RetryAndResumeDbStateTests(Case):
+    def setUp(self):
+        super().setUp()
+        self._orig_scrapers = dict(runner.SCRAPERS)
+        self._orig_mgr = server.manager
+        self.mgr = runner.RunManager()
+        server.manager = self.mgr
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        runner.SCRAPERS.clear()
+        runner.SCRAPERS.update(self._orig_scrapers)
+        server.manager = self._orig_mgr
+
+    def test_retry_and_resume_clear_finished_and_message_while_running(self):
+        rows = listings("yandex", 20)
+        captured = {}
+        state = {"mode": "fail_retry", "calls": 0}
+
+        class Y(Yandex):
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def _load(self, index):
+                state["calls"] += 1
+                c = con()
+                row = c.execute("SELECT id, status, finished, message FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+                c.close()
+                if state["mode"] == "fail_retry" and state["calls"] == 1:
+                    raise IOError("temporary error 1")
+                if state["mode"] == "fail_retry" and state["calls"] >= 2:
+                    if "auto_retry" not in captured:
+                        captured["auto_retry"] = (row["status"], row["finished"], row["message"])
+                    raise IOError("hard error")
+                if state["mode"] == "resume":
+                    captured["manual_resume"] = (row["status"], row["finished"], row["message"])
+                chunk = rows[index * 10: (index + 1) * 10]
+                return [yandex_offer(r) for r in chunk], {"totalPages": 2, "totalItems": 20}
+
+        self.mgr._retry_pause = lambda retry_num, stop: None
+        runner.SCRAPERS["yandex"] = Y
+        self.mgr.start(["yandex"])
+        _wait_idle(self.mgr)
+
+        self.assertEqual(captured.get("auto_retry"), ("running", None, ""))
+        rid = self.mgr.snapshot()["status"]["yandex"]["run_id"]
+        self.assertTrue(self.mgr.snapshot()["status"]["yandex"]["can_continue"])
+
+        state["mode"] = "resume"
+        server.run_continue({"run_id": rid})
+        _wait_idle(self.mgr)
+        self.assertEqual(captured.get("manual_resume"), ("running", None, ""))
+
+
 if __name__ == "__main__":
     unittest.main()

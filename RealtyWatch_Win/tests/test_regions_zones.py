@@ -583,6 +583,44 @@ class TestRegionsAndZones(support.Case):
         self.assertTrue(any("Яндекс" in w for w in res["resolution"]["warnings"]))
         self.assertTrue(any("Авито" in w for w in res["resolution"]["warnings"]))
 
+    def test_resolve_from_map_does_not_pull_distant_neighbor_subject_via_search_bbox(self):
+        orig_rev = regions._reverse_osm
+        self.addCleanup(setattr, regions, "_reverse_osm", orig_rev)
+
+        def fake_rev(lat, lon):
+            if lat < 44.70:
+                return {"address": {"state": "Севастополь", "county": "Балаклавский район"}}
+            return {"address": {"state": "Республика Крым", "county": "Симферопольский район"}}
+
+        regions._reverse_osm = fake_rev
+
+        poly = [[44.786, 33.55], [45.22, 33.55], [45.22, 34.18], [44.786, 34.18]]
+        res = server.resolve_region_from_map({
+            "zone_a": {"mode": "circle", "center": [44.952, 34.102], "radius_m": 2500, "polygon": None},
+            "zone_b": {"mode": "polygon", "center": [45.00, 33.86], "radius_m": 15000, "polygon": poly},
+            "zone_c": {"mode": "polygon", "center": [45.00, 33.86], "radius_m": 25000, "polygon": poly},
+        })
+        self.assertEqual(res["sites"]["cian"]["region"], 181462)
+        self.assertNotIn("regions", res["sites"]["cian"])
+        self.assertLess(res["sites"]["cian"]["bbox"][0], 44.70)
+        self.assertEqual(res["sites"]["cian"]["max_pages"], 80)
+        self.assertEqual(res["sites"]["avito"]["max_pages"], 60)
+        self.assertEqual(res["sites"]["yandex"]["max_pages"], 80)
+
+    def test_server_merge_preserves_higher_user_max_pages_and_clamps_300(self):
+        cfg = settings.load()
+        cfg["sites"]["cian"]["max_pages"] = 120
+        settings.save(cfg)
+
+        out = server.update_session_full({
+            "sites": {
+                "cian": {"max_pages": 80},
+                "avito": {"max_pages": 500},
+            }
+        })
+        self.assertEqual(out["settings"]["sites"]["cian"]["max_pages"], 120)
+        self.assertEqual(out["settings"]["sites"]["avito"]["max_pages"], 300)
+
 
 if __name__ == "__main__":
     unittest.main()

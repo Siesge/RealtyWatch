@@ -1,5 +1,6 @@
 """Выдача Авито: все объявления страницы берутся из данных для поисковиков, даже если браузер дорисовал
 только часть карточек; карусель рекомендаций не собирается; у объявления без карточки адрес остаётся из базы."""
+from app import runner, settings
 from app.scrapers.avito import Avito
 from tests.support import Case, avito_page, con, last_run, listings, run
 
@@ -49,3 +50,141 @@ class AvitoPage(Case):
     def test_fallback_without_schema_data(self):
         run("avito", avito(lambda p: avito_page(self.rows[(p - 1) * 50: p * 50], len(self.rows), carousel=self.reco)))
         self.assertEqual(self.ids(), {r["source_id"] for r in self.rows})
+
+
+class AvitoFarCityPrefilterTests(Case):
+    def _corridor_cfg(self, strict_prefix=False):
+        cfg = settings.load()
+        cfg["sites"]["avito"]["strict_prefix"] = strict_prefix
+        cfg["sites"]["avito"]["search_url"] = "https://www.avito.ru/respublika_krym/kvartiry/prodam"
+        cfg["region"] = {
+            "zone_a": {"mode": "circle", "center": [44.952, 34.102], "radius_m": 2500, "polygon": None},
+            "zone_b": {"mode": "circle", "center": [44.952, 34.102], "radius_m": 8000, "polygon": None},
+            "zone_c": {
+                "mode": "polygon",
+                "center": [45.04, 33.85],
+                "radius_m": 25000,
+                "polygon": [[44.88, 33.50], [45.20, 33.50], [45.20, 34.20], [44.88, 34.20]],
+            },
+            "filter_outside_c": True,
+        }
+        return cfg
+
+    def test_should_skip_details_policy(self):
+        cfg = self._corridor_cfg(strict_prefix=False)
+        sc = Avito(cfg, lambda m: None, None, lambda **k: None)
+        reg = cfg["region"]
+
+        for far_slug in ("kerch", "feodosiya", "dzhankoy", "yalta"):
+            skip, got = sc.should_skip_details({"url": f"https://www.avito.ru/{far_slug}/kvartiry/123_1"}, region=reg)
+            self.assertEqual((skip, got), (True, far_slug))
+
+        for keep_slug in ("simferopol", "saki", "mirnoe", "gvardeyskoe", "zhavoronki"):
+            skip, got = sc.should_skip_details({"url": f"https://www.avito.ru/{keep_slug}/kvartiry/123_2"}, region=reg)
+            self.assertEqual((skip, got), (False, None), keep_slug)
+
+        # Для зоны только вокруг Симферополя (без Сак) Евпатория тоже > 35 км и пропускается
+        simf_only = {
+            "zone_c": {"mode": "circle", "center": [44.9521, 34.1024], "radius_m": 15000, "polygon": None}
+        }
+        self.assertEqual(
+            sc.should_skip_details({"url": "https://www.avito.ru/evpatoriya/kvartiry/123_3"}, region=simf_only),
+            (True, "evpatoriya"),
+        )
+
+        # При отсутствии zone_c не пропускаем ничего
+        self.assertEqual(
+            sc.should_skip_details({"url": "https://www.avito.ru/kerch/kvartiry/123_4"}, region={}),
+            (False, None),
+        )
+
+        # При strict_prefix=True пред-фильтр выключен
+        sc_strict = Avito(self._corridor_cfg(strict_prefix=True), lambda m: None, None, lambda **k: None)
+        self.assertEqual(
+            sc_strict.should_skip_details({"url": "https://www.avito.ru/kerch/kvartiry/123_5"}, region=reg),
+            (False, None),
+        )
+
+    def test_runner_skips_far_city_details_and_logs_count(self):
+        cfg = self._corridor_cfg(strict_prefix=False)
+        settings.save(cfg)
+
+        rows = listings("avito", 3, seed=404)
+        rows[0]["source_id"] = "9001"
+        rows[0]["url"] = "https://www.avito.ru/kerch/kvartiry/2-k_60_m_9001"
+        rows[0]["address"] = "Керчь, ул. Ленина, 1"
+        rows[1]["source_id"] = "9002"
+        rows[1]["url"] = "https://www.avito.ru/mirnoe/kvartiry/2-k_60_m_9002"
+        rows[1]["address"] = "Мирное, ул. Садовая, 2"
+        rows[2]["source_id"] = "9003"
+        rows[2]["url"] = "https://www.avito.ru/simferopol/kvartiry/2-k_60_m_9003"
+        rows[2]["address"] = "Симферополь, ул. Кирова, 3"
+        for r in rows:
+            r["source"] = "avito"
+            r["lat"] = None
+            r["lon"] = None
+            r["details_fetched"] = 0
+            r["price"] = 10_000_000
+            r["rooms"] = 2
+            r["area"] = 60.0
+            r["property_type"] = "flat"
+            r["renovation"] = "euro"
+            r["is_share"] = False
+            r["is_encumbrance"] = False
+            r["is_auction"] = False
+
+        enriched_ids = []
+        logs = []
+
+        class ASpy(Avito):
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def _get_search_html(self, url, page=1):
+                return avito_page(rows, 3, ld=False)
+
+            def _load_page(self, page, base_url=None):
+                return 3, [(r["source_id"], None, None) for r in rows], {"dom": 3, "raw": 3}
+
+            def _from_list(self, it, prefix, default_pt="flat"):
+                return None
+
+            def listings(self):
+                for r in rows:
+                    yield dict(r)
+                self.finish(2, 1, 60, 3, 3)
+
+            def enrich(self, item):
+                enriched_ids.append(item["source_id"])
+                item["details_fetched"] = 1
+                return item
+
+        orig_scrapers = dict(runner.SCRAPERS)
+        runner.SCRAPERS["avito"] = ASpy
+        try:
+            mgr = runner.RunManager()
+            orig_log = mgr._log
+            mgr._log = lambda src, msg: (logs.append(msg), orig_log(src, msg))[1]
+            mgr.start(["avito"])
+            import time
+            deadline = time.time() + 10.0
+            while mgr.any_running() and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(mgr.any_running())
+        finally:
+            runner.SCRAPERS.clear()
+            runner.SCRAPERS.update(orig_scrapers)
+
+        self.assertEqual(sorted(enriched_ids), ["9002", "9003"])
+        self.assertTrue(any("пропущены детали далёких городов: 1" in m for m in logs), f"нет лога пропуска: {logs}")
+
+    def test_finish_message_includes_coverage_percent_and_max_pages_hint(self):
+        sc = Avito(self._corridor_cfg(strict_prefix=False), lambda m: None, None, lambda **k: None)
+        sc.finish(61, 100, 60, 3000, 5000)
+        self.assertFalse(sc.complete)
+        self.assertIn("~60%", sc.incomplete_reason)
+        self.assertIn("Макс. страниц", sc.incomplete_reason)
+        self.assertIn("60", sc.incomplete_reason)

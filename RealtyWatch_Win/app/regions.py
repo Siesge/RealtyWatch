@@ -7,7 +7,7 @@ import urllib.request
 
 from . import geo, geo_catalog, settings
 
-USER_AGENT = "RealtyWatch/1.9.2 (desktop region setup)"
+USER_AGENT = "RealtyWatch/1.9.3 (desktop region setup)"
 _REVERSE_CACHE = {}
 _REVERSE_CACHE_MAX = 256
 
@@ -822,7 +822,18 @@ def resolve_from_map(payload):
                 matched.append(m)
 
     search_bbox, buf_km = _buffered_bbox(union_bbox, span_m)
-    probe = _probe_area_osm(clat, clon, search_bbox)
+    # Проверка пересечения субъектов РФ идёт по РЕАЛЬНЫМ границам зон (с малым допуском 3 км),
+    # а НЕ по расширенному search_bbox (±25%), чтобы соседний субъект (напр. Севастополь) не цеплялся случайно.
+    subj_dlat = 3000.0 / 110540.0
+    mid_lat_u = (union_bbox[0] + union_bbox[1]) / 2.0
+    subj_dlon = 3000.0 / max(1.0, 111320.0 * max(0.1, abs(math.cos(math.radians(mid_lat_u)))))
+    subject_probe_bbox = [
+        round(union_bbox[0] - subj_dlat, 6),
+        round(union_bbox[1] + subj_dlat, 6),
+        round(union_bbox[2] - subj_dlon, 6),
+        round(union_bbox[3] + subj_dlon, 6),
+    ]
+    probe = _probe_area_osm(clat, clon, subject_probe_bbox)
     rev = probe["center_rev"]
     addr = (rev or {}).get("address") or {}
     state_name = str(addr.get("state") or addr.get("region") or "").strip()
@@ -946,9 +957,9 @@ def resolve_from_map(payload):
                 )
 
         sites = {
-            "cian": cian_cfg,
-            "avito": {"search_url": f"https://www.avito.ru/{a_slug}/kvartiry/prodam", "strict_prefix": False},
-            "yandex": y_cfg,
+            "cian": {**cian_cfg, "max_pages": 80},
+            "avito": {"search_url": f"https://www.avito.ru/{a_slug}/kvartiry/prodam", "strict_prefix": False, "max_pages": 60},
+            "yandex": {**y_cfg, "max_pages": 80},
         }
         subj_label = subj["name"] if subj else "регион"
         warnings.append(

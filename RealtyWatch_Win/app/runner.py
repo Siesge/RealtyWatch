@@ -328,7 +328,7 @@ class RunManager:
             last_declared = saved.get("declared", row["declared"] if row else None)
             init_page = int(saved.get("page") or 0)
             init_pages = int(saved.get("pages") or ((row["pages"] if row else 0) or 0))
-            con.execute("UPDATE runs SET status='running' WHERE id=?", (run_id,))
+            con.execute("UPDATE runs SET status='running', finished=NULL, message='' WHERE id=?", (run_id,))
             con.commit()
 
         with self.lock:
@@ -458,6 +458,8 @@ class RunManager:
                         scraper.close()
                         scraper = None
                         rl.suppress_snapshots = True
+                        con.execute("UPDATE runs SET status='running', finished=NULL, message='' WHERE id=?", (run_id,))
+                        con.commit()
                         err_txt = f"блокировка: {e}" if is_blocked else f"{type(e).__name__}: {e}"
                         cur_p = (self.status.get(source) or {}).get("page") or 0
                         where = f"с сохранённой позиции (шаг {cur_p})" if scraper_ckpt.get("_steps") else "с начала"
@@ -501,6 +503,8 @@ class RunManager:
             con.commit()
             con.close()
             pr(state=state, message=message, finished=fin_ts, can_continue=can_continue, run_id=run_id, retry=0)
+            if counts.get("details_skipped_far"):
+                lg(f"пропущены детали далёких городов: {counts['details_skipped_far']}")
             lg(f"завершено: {STATE_LABEL.get(state, state)} — {message}")
             rl.line(
                 f"итог: заявлено сайтом {last_declared if last_declared is not None else '—'}, собрано уникальных {len(seen)}, "
@@ -678,10 +682,16 @@ class RunManager:
                     item[k] = existing[k]
         if hasattr(scraper, "enrich") and not item.get("details_fetched") and scraper.site.get("details", True):
             pre = [r for r in rules.evaluate(dict(item), dict(f, renovation="off"), region=cfg.get("region"))]
-            if not pre and counts["details"] < scraper.site.get("max_details", 400):
-                scraper.wait()
-                scraper.enrich(item)
-                counts["details"] += 1
+            if not pre:
+                skip_far = False
+                if hasattr(scraper, "should_skip_details"):
+                    skip_far, _ = scraper.should_skip_details(item, region=cfg.get("region"))
+                if skip_far:
+                    counts["details_skipped_far"] = counts.get("details_skipped_far", 0) + 1
+                elif counts["details"] < scraper.site.get("max_details", 400):
+                    scraper.wait()
+                    scraper.enrich(item)
+                    counts["details"] += 1
         item["zone"] = geo.classify(item, cfg["zone"], region=cfg.get("region"))
         item["excluded"] = rules.evaluate(item, f, region=cfg.get("region"))
         res = db.upsert(con, item, run_id, baseline)
