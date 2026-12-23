@@ -621,6 +621,55 @@ class TestRegionsAndZones(support.Case):
         self.assertEqual(out["settings"]["sites"]["cian"]["max_pages"], 120)
         self.assertEqual(out["settings"]["sites"]["avito"]["max_pages"], 300)
 
+    def test_simferopol_saki_real_octagon_does_not_pull_sevastopol(self):
+        orig_rev = regions._reverse_osm
+        self.addCleanup(setattr, regions, "_reverse_osm", orig_rev)
+        queried = []
+
+        def fake_rev(lat, lon):
+            queried.append((lat, lon))
+            # Пустой ЮЗ-угол описанного прямоугольника (~44.759, 33.410) и зона Севастополя
+            if lat < 44.78 or (lat < 44.84 and lon < 33.55):
+                return {"address": {"state": "Севастополь", "county": "Балаклавский район"}}
+            return {"address": {"state": "Республика Крым", "county": "Симферопольский район"}}
+
+        regions._reverse_osm = fake_rev
+
+        zone_c_poly = [
+            [45.168484, 33.447876],
+            [45.261355, 33.612661],
+            [45.17042, 34.129022],
+            [45.085157, 34.365221],
+            [44.941473, 34.392693],
+            [44.816916, 34.318549],
+            [44.785734, 34.134517],
+            [44.853922, 33.505552],
+        ]
+        zone_b_poly = [
+            [45.045389, 33.570097], [45.056061, 33.710173], [44.998796, 33.873597],
+            [45.003166, 33.940202], [45.038597, 34.00062], [45.047815, 34.098815],
+            [45.010448, 34.211429], [44.957996, 34.226535], [44.909387, 34.230655],
+            [44.869496, 34.16885], [44.859763, 34.07684], [44.879228, 33.975217],
+            [44.898687, 33.793947], [44.904523, 33.589326],
+        ]
+        zone_a_poly = [
+            [45.005108, 33.588638], [44.991027, 33.693009],
+            [44.951193, 33.693695], [44.941959, 33.599625],
+        ]
+        res = server.resolve_region_from_map({
+            "zone_a": {"mode": "polygon", "center": [44.972322, 33.643742], "radius_m": 1500, "polygon": zone_a_poly},
+            "zone_b": {"mode": "polygon", "center": [44.962811, 33.961879], "radius_m": 6000, "polygon": zone_b_poly},
+            "zone_c": {"mode": "polygon", "center": [45.010433, 33.988261], "radius_m": 38786, "polygon": zone_c_poly},
+        })
+        self.assertFalse(any(lat < 44.78 and lon < 33.50 for lat, lon in queried),
+                         f"пустой ЮЗ-угол bbox не должен опрашиваться: {queried}")
+        self.assertLessEqual(len(queried), 8)
+        self.assertEqual(res["sites"]["cian"]["region"], 181462)
+        self.assertNotIn("regions", res["sites"]["cian"])
+        # Расширенный search_bbox (±25%) сохранён без изменений
+        self.assertLess(res["sites"]["cian"]["bbox"][0], 44.70)
+        self.assertIn("лимит стр. 80/60/80", res["resolution"]["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

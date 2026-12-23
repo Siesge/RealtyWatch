@@ -225,7 +225,8 @@ class PickRuns(Case):
 
         js = (paths.WEB / "app.js").read_text(encoding="utf-8")
         css = (paths.WEB / "app.css").read_text(encoding="utf-8")
-        self.assertIn('api("/api/db/launches?limit=200")', js)
+        self.assertIn("api(`/api/db/launches?", js)
+        self.assertIn('limit: "200"', js)
         self.assertIn('class="runs-groups"', js)
         self.assertIn('class="btn-sec danger" id="btnPickRuns"', js)
         self.assertIn("Удалить выбранные прогоны", js)

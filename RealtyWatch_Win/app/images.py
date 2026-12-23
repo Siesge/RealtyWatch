@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from curl_cffi import requests as cffi
 
+from . import db
 from .paths import IMAGES
 
 MAX_TRIES = 6
@@ -107,12 +108,12 @@ def repair(connect, sources=None, log=None, stop=None, workers=4):
                 r, good = res
                 if good:
                     ok += 1
-                    con.execute("UPDATE listings SET img_tries=0 WHERE source=? AND source_id=?", (r["source"], r["source_id"]))
+                    sql = "UPDATE listings SET img_tries=0 WHERE source=? AND source_id=?"
                 else:
                     failed += 1
-                    con.execute("UPDATE listings SET img_tries=COALESCE(img_tries,0)+1 WHERE source=? AND source_id=?",
-                                (r["source"], r["source_id"]))
-        con.commit()
+                    sql = "UPDATE listings SET img_tries=COALESCE(img_tries,0)+1 WHERE source=? AND source_id=?"
+                params = (r["source"], r["source_id"])
+                db.retry_locked(con, lambda s=sql, p=params: (con.execute(s, p), con.commit()))
         if log:
             log(f"фото: загружено {ok}, не удалось {failed}" + (f", без адреса фото {no_url}" if no_url else ""))
         return {"ok": ok, "failed": failed, "no_url": no_url}

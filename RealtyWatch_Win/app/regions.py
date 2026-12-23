@@ -7,7 +7,7 @@ import urllib.request
 
 from . import geo, geo_catalog, settings
 
-USER_AGENT = "RealtyWatch/1.9.3 (desktop region setup)"
+USER_AGENT = "RealtyWatch/1.9.4 (desktop region setup)"
 _REVERSE_CACHE = {}
 _REVERSE_CACHE_MAX = 256
 
@@ -458,24 +458,92 @@ def _buffered_bbox(union_bbox, span_m):
     )
 
 
-def _probe_area_osm(clat, clon, search_bbox):
-    """Проверяет центр и до 4 углов search_bbox через Nominatim OSM (не более 5 запросов, устойчиво к офлайну)."""
-    min_lat, max_lat, min_lon, max_lon = search_bbox
-    candidates = [
-        (clat, clon),
-        (min_lat, min_lon),
-        (min_lat, max_lon),
-        (max_lat, min_lon),
-        (max_lat, max_lon),
-    ]
+def _zone_probe_points(rbs, eval_keys, clat, clon, limit=8):
+    """Отбирает реальные вершины/границы полигонов и окружностей A/B/C (без пустых углов bbox).
+    Первой точкой всегда идёт опорный центр (clat, clon)."""
+    pts = [(float(clat), float(clon))]
+    raw = []
+    for k in eval_keys:
+        rb = rbs.get(k)
+        if not rb:
+            continue
+        if rb.get("mode") == "polygon" and rb.get("polygon"):
+            for v in rb["polygon"]:
+                try:
+                    raw.append((float(v[0]), float(v[1])))
+                except (TypeError, ValueError, IndexError):
+                    continue
+        elif rb.get("mode") == "circle" and rb.get("center"):
+            c = rb["center"]
+            r = float(rb.get("radius_m") or 0.0)
+            if r <= 0:
+                continue
+            lat0, lon0 = float(c[0]), float(c[1])
+            dlat = r / 110540.0
+            dlon = r / max(1.0, 111320.0 * max(0.1, abs(math.cos(math.radians(lat0)))))
+            for i in range(8):
+                ang = i * math.pi / 4.0
+                raw.append((lat0 + dlat * math.sin(ang), lon0 + dlon * math.cos(ang)))
+
+    ordered = []
+    if raw:
+        ordered.extend([
+            max(raw, key=lambda p: p[0]),             # N
+            min(raw, key=lambda p: p[0]),             # S
+            max(raw, key=lambda p: p[1]),             # E
+            min(raw, key=lambda p: p[1]),             # W
+            max(raw, key=lambda p: p[0] + p[1]),      # NE
+            min(raw, key=lambda p: p[0] + p[1]),      # SW
+            max(raw, key=lambda p: p[0] - p[1]),      # NW
+            min(raw, key=lambda p: p[0] - p[1]),      # SE
+            *raw,
+        ])
+    seen = set()
+    out = []
+    for plat, plon in pts + ordered:
+        pk = (round(float(plat), 3), round(float(plon), 3))
+        if pk in seen:
+            continue
+        seen.add(pk)
+        out.append((round(float(plat), 6), round(float(plon), 6)))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _probe_area_osm(clat, clon, search_bbox_or_pts):
+    """Проверяет центр и реальные границы зон (или 4 угла bbox для обратной совместимости) через Nominatim OSM."""
+    is_bbox = (
+        isinstance(search_bbox_or_pts, (list, tuple))
+        and len(search_bbox_or_pts) == 4
+        and all(isinstance(x, (int, float)) for x in search_bbox_or_pts)
+    )
+    if is_bbox:
+        min_lat, max_lat, min_lon, max_lon = search_bbox_or_pts
+        candidates = [
+            (clat, clon),
+            (min_lat, min_lon),
+            (min_lat, max_lon),
+            (max_lat, min_lon),
+            (max_lat, max_lon),
+        ]
+        round_ndigits = 2
+        cap = 5
+    else:
+        candidates = list(search_bbox_or_pts or [(clat, clon)])
+        if not candidates:
+            candidates = [(clat, clon)]
+        round_ndigits = 3
+        cap = 8
+
     seen_pts = set()
     sample_pts = []
     for plat, plon in candidates:
-        pk = (round(float(plat), 2), round(float(plon), 2))
+        pk = (round(float(plat), round_ndigits), round(float(plon), round_ndigits))
         if pk not in seen_pts:
             seen_pts.add(pk)
             sample_pts.append((float(plat), float(plon)))
-        if len(sample_pts) >= 5:
+        if len(sample_pts) >= cap:
             break
 
     center_rev = None
@@ -742,7 +810,15 @@ def _format_sources_summary(display_name, subject_name, sites, buf_km=None):
     y_path = str(y.get("region_path") or "")
     y_bbox = f" (bbox ±{buf_km:g} км)" if y.get("bbox") and buf_km else (" (bbox)" if y.get("bbox") else "")
     loc = f"{display_name} ({subject_name})" if subject_name and subject_name.lower() not in display_name.lower() else display_name
-    return f"✓ {loc} · ЦИАН {c_txt} · Авито {a_slug} ({a_mode}) · Яндекс {y_path}{y_bbox}"
+    mp_vals = [
+        (sites.get("cian") or {}).get("max_pages"),
+        (sites.get("avito") or {}).get("max_pages"),
+        (sites.get("yandex") or {}).get("max_pages"),
+    ]
+    mp_sfx = ""
+    if any(mp_vals):
+        mp_sfx = " · лимит стр. " + "/".join(str(x or "—") for x in mp_vals)
+    return f"✓ {loc} · ЦИАН {c_txt} · Авито {a_slug} ({a_mode}) · Яндекс {y_path}{y_bbox}{mp_sfx}"
 
 
 def resolve_from_map(payload):
@@ -822,18 +898,10 @@ def resolve_from_map(payload):
                 matched.append(m)
 
     search_bbox, buf_km = _buffered_bbox(union_bbox, span_m)
-    # Проверка пересечения субъектов РФ идёт по РЕАЛЬНЫМ границам зон (с малым допуском 3 км),
-    # а НЕ по расширенному search_bbox (±25%), чтобы соседний субъект (напр. Севастополь) не цеплялся случайно.
-    subj_dlat = 3000.0 / 110540.0
-    mid_lat_u = (union_bbox[0] + union_bbox[1]) / 2.0
-    subj_dlon = 3000.0 / max(1.0, 111320.0 * max(0.1, abs(math.cos(math.radians(mid_lat_u)))))
-    subject_probe_bbox = [
-        round(union_bbox[0] - subj_dlat, 6),
-        round(union_bbox[1] + subj_dlat, 6),
-        round(union_bbox[2] - subj_dlon, 6),
-        round(union_bbox[3] + subj_dlon, 6),
-    ]
-    probe = _probe_area_osm(clat, clon, subject_probe_bbox)
+    # Проверка пересечения субъектов РФ идёт по РЕАЛЬНЫМ вершинам полигонов / окружностей A/B/C,
+    # а НЕ по углам описанного прямоугольника (иначе пустой угол bbox может зацепить чужой субъект).
+    probe_pts = _zone_probe_points(rbs, eval_keys, clat, clon, limit=8)
+    probe = _probe_area_osm(clat, clon, probe_pts)
     rev = probe["center_rev"]
     addr = (rev or {}).get("address") or {}
     state_name = str(addr.get("state") or addr.get("region") or "").strip()

@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import threading
+import time
 from datetime import datetime
 
 from .paths import DB_DIR
@@ -199,17 +200,44 @@ def connect(db_file=None):
     key = str(target)
     with _init_lock:
         if (db_file is None and not _initialized) or key not in _initialized_files:
-            con = sqlite3.connect(target, timeout=30)
+            con = sqlite3.connect(target, timeout=60)
+            con.execute("PRAGMA busy_timeout=60000")
             con.execute("PRAGMA journal_mode=WAL")
             migrate(con)
             con.close()
             _initialized_files.add(key)
             if db_file is None:
                 _initialized = True
-    con = sqlite3.connect(target, timeout=30)
+    con = sqlite3.connect(target, timeout=60)
+    con.execute("PRAGMA busy_timeout=60000")
     con.execute("PRAGMA synchronous=NORMAL")
     con.row_factory = sqlite3.Row
     return con
+
+
+def is_locked_error(exc) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def retry_locked(con, fn, *, tries: int = 5, delays=(0.2, 0.5, 1.0, 2.0, 4.0)):
+    """Повторяет операцию SQLite при транзиентной блокировке (locked/busy) с rollback и коротким backoff."""
+    total = max(1, int(tries))
+    for attempt in range(total):
+        try:
+            return fn()
+        except sqlite3.OperationalError as exc:
+            if not is_locked_error(exc) or attempt + 1 >= total:
+                raise
+            try:
+                con.rollback()
+            except Exception:
+                pass
+            delay = delays[min(attempt, len(delays) - 1)] if delays else 0.2
+            if delay > 0:
+                time.sleep(delay)
 
 
 SCHEMA_VERSION = 6

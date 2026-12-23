@@ -534,6 +534,85 @@ class YandexPaginationSplitTests(Case):
         c.close()
         self.assertEqual(cnt, 20)
 
+    def test_rooms_total_split_in_dense_fuzzy_band_and_checkpoint_resume(self):
+        """В густом размытом окне > 500 при нескольких выбранных комнатностях (1, 2, 3)
+        выдача разбивается по roomsTotal, поддерживает чекпоинт/продолжение и дедуплицирует пересечения."""
+        cfg = settings.load()
+        cfg["filters"]["rooms"] = [1, 2, 3]
+        cfg["filters"]["price_min"] = 4_600_000
+        cfg["filters"]["price_max"] = 4_900_000
+        settings.save(cfg)
+
+        def make_offer(oid, price, rooms):
+            row = listings("yandex", 1, seed=800 + int(oid) % 50)[0]
+            row["source_id"] = str(oid)
+            row["price"] = price
+            row["rooms"] = rooms
+            o = yandex_offer(row)
+            o["roomsTotal"] = rooms
+            return o
+
+        shared_offer = make_offer("880000", 4_750_000, 2)
+        room_data = {
+            "1": [make_offer(f"8810{i:02d}", 4_700_000 + i * 5000, 1) for i in range(4)],
+            "2": [shared_offer] + [make_offer(f"8820{i:02d}", 4_720_000 + i * 5000, 2) for i in range(3)],
+            "3": [shared_offer] + [make_offer(f"8830{i:02d}", 4_780_000 + i * 5000, 3) for i in range(2)],
+        }
+        fuzzy_prices = [4_400_000, 4_450_000, 4_750_000, 5_050_000, 5_100_000]
+        combined_offers = [make_offer(f"8890{i:02d}", fuzzy_prices[i % len(fuzzy_prices)], 2) for i in range(20)]
+
+        req_rooms = []
+        fail_state = {"failed_r2": False}
+        logs = []
+
+        class YRooms(Yandex):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                orig_log = self.log
+                self.log = lambda m: (logs.append(m), orig_log(m))[1]
+
+                def fake_get(url, **gkw):
+                    qs = parse_qs(urlsplit(url).query)
+                    rt = tuple(qs.get("roomsTotal", []))
+                    req_rooms.append(rt)
+                    if len(rt) == 1:
+                        r = rt[0]
+                        if r == "2" and not fail_state["failed_r2"]:
+                            fail_state["failed_r2"] = True
+                            raise Blocked("временный сбой на 2-к")
+                        items = room_data[r]
+                        st = _make_state(items, len(items), 1)
+                    else:
+                        st = _make_state(combined_offers, 999, 25)
+                    return SimpleNamespace(text=f"<script>window.INITIAL_STATE={json.dumps(st)};</script>", status_code=200, url=url)
+
+                self.http.get = fake_get
+
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+        self.mgr._retry_pause = lambda retry_num, stop: None
+        runner.SCRAPERS["yandex"] = YRooms
+        self.mgr.start(["yandex"])
+        _wait_idle(self.mgr)
+
+        self.assertTrue(fail_state["failed_r2"])
+        self.assertIn(("1",), req_rooms)
+        self.assertIn(("2",), req_rooms)
+        self.assertIn(("3",), req_rooms)
+        self.assertGreaterEqual(req_rooms.count(("2",)), 2, "после сбоя 2-к должна повториться из чекпоинта")
+        self.assertTrue(any("разбиваю по комнатности" in m for m in logs), f"нет лога о делении по комнатности: {logs}")
+
+        c = con()
+        got_ids = {r[0] for r in c.execute("SELECT source_id FROM listings WHERE source='yandex'")}
+        c.close()
+        expected_room_ids = {str(o["offerId"]) for items in room_data.values() for o in items}
+        self.assertTrue(expected_room_ids.issubset(got_ids))
+        self.assertEqual(len([x for x in got_ids if x == "880000"]), 1, "пересечение должно дедуплицироваться")
+
 
 class YandexBboxTests(Case):
     def test_optional_bbox_in_page_url_and_backward_compat(self):

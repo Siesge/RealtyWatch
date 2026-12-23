@@ -1903,13 +1903,59 @@ function runLowCoverage(r) {
   return !!(r.declared && r.collected != null && r.collected < (r.source === "cian" ? 0.85 : 0.95) * r.declared && r.source !== "avito");
 }
 
+let RUNS_FILTER = { from: "", to: "" };
+let RUNS_SELECTED = new Set();
+
+function isAnyRunning(status) {
+  const src = status || LAST_STATUS || {};
+  return Object.values(src).some(v => !!(v && (v.running || v.state === "running")));
+}
+
+function syncRunButtons(status) {
+  const running = isAnyRunning(status);
+  const runBtn = $("#btnRun"), stopBtn = $("#btnStop");
+  if (runBtn) {
+    runBtn.disabled = running;
+    runBtn.classList.toggle("is-busy", running);
+    runBtn.title = running ? "Идёт сбор данных" : "Запустить сбор выбранных сайтов сейчас";
+  }
+  if (stopBtn) {
+    stopBtn.disabled = !running;
+    stopBtn.classList.toggle("is-active", running);
+    stopBtn.title = running ? "Остановить сбор (текущая страница будет дочитана)" : "Сбор не запущен";
+  }
+  const rpGo = $("#rpGo");
+  if (rpGo) rpGo.disabled = running || RUNS_SELECTED.size === 0;
+}
+
 async function renderRuns() {
-  const groups = await api("/api/db/launches?limit=200");
+  const qs = new URLSearchParams({ limit: "200" });
+  if (RUNS_FILTER.from) qs.set("from", RUNS_FILTER.from);
+  if (RUNS_FILTER.to) qs.set("to", RUNS_FILTER.to);
+  const groups = await api(`/api/db/launches?${qs.toString()}`);
   const hm = s => (s || "").replace("T", " ").slice(11, 16);
   const num = (label, v, cls = "", tip = "") => v == null ? ""
     : `<span class="rp-num"${tip ? ` title="${esc(tip)}"` : ""}>${label} <b${cls ? ` class="${cls}"` : ""}>${fmt(v)}</b></span>`;
-  $("#view-runs").innerHTML = groups.length ? `<div class="runs-groups">${groups.map(g => `<div class="rp-g">
+  const validIds = new Set(groups.flatMap(g => g.runs.map(r => String(r.id))));
+  for (const id of [...RUNS_SELECTED]) {
+    if (!validIds.has(String(id))) RUNS_SELECTED.delete(id);
+  }
+  const toolbar = `<div class="runs-tools">
+    <div class="runs-dates">
+      <label><span>с</span><input type="date" id="runsFrom" value="${esc(RUNS_FILTER.from)}"></label>
+      <label><span>по</span><input type="date" id="runsTo" value="${esc(RUNS_FILTER.to)}"></label>
+      <button type="button" class="btn-sec sm" id="runsClearDates"${RUNS_FILTER.from || RUNS_FILTER.to ? "" : " disabled"}>Сбросить</button>
+    </div>
+    <div class="runs-sel-acts">
+      <button type="button" class="chip" id="rpBad" title="Отметить все запуски, где хотя бы один сайт закончил не «готово»"${groups.length ? "" : " disabled"}>Отметить неудачные</button>
+      <button type="button" class="chip" id="rpNone"${groups.length ? "" : " disabled"}>Снять все</button>
+      <span class="meta" id="rpCount">Ничего не выбрано</span>
+      <button type="button" class="btn-sec sm danger" id="rpGo" disabled>Удалить выбранные…</button>
+    </div>
+  </div>`;
+  const body = groups.length ? `<div class="runs-groups">${groups.map((g, k) => `<div class="rp-g">
     <div class="rp-gh">
+      <label class="rp-chk" title="Выбрать все сайты этого запуска"><input type="checkbox" class="rp-all" data-k="${k}"></label>
       <span class="rp-when"><b>${dtt(g.started)}</b><i>${g.runs.length} ${plural(g.runs.length, "сайт", "сайта", "сайтов")} · собрано ${fmt(g.collected)}</i></span>
       ${runGroupBadge(g)}
     </div>
@@ -1918,7 +1964,9 @@ async function renderRuns() {
       const span = hm(r.started) + (r.finished ? `–${hm(r.finished)}` : "");
       const meta = [span, r.mode].filter(Boolean).join(" · ");
       const timeTip = [`Старт: ${dtt(r.started)}`, r.finished ? `Финиш: ${dtt(r.finished)}` : "", r.mode ? `Режим: ${r.mode}` : ""].filter(Boolean).join("\n");
+      const checked = RUNS_SELECTED.has(Number(r.id)) ? " checked" : "";
       return `<div class="rp-r">
+        <label class="rp-chk" title="Отметить прогон №${r.id} для удаления"><input type="checkbox" class="rp-run" data-k="${k}" value="${r.id}"${checked}></label>
         <span class="rp-src"><i class="sdot ${r.source}"></i>${SRC[r.source] || r.source}</span>
         <span class="st-badge ${r.status}" title="${esc(STATE_TIP[r.status] || "")}">${STATE[r.status] || r.status}</span>
         ${meta ? `<span class="rp-time" title="${esc(timeTip)}">${esc(meta)}</span>` : ""}
@@ -1928,7 +1976,78 @@ async function renderRuns() {
       </div>`;
     }).join("")}
   </div>`).join("")}</div>`
-    : `<div class="empty"><b>Прогонов ещё не было</b>Запустите сбор данных в панели слева</div>${aboutTab("runs")}`;
+    : (RUNS_FILTER.from || RUNS_FILTER.to
+      ? `<div class="empty"><b>За выбранный период прогонов нет</b>Измените даты или нажмите «Сбросить»</div>`
+      : `<div class="empty"><b>Прогонов ещё не было</b>Запустите сбор данных в панели слева</div>${aboutTab("runs")}`);
+  $("#view-runs").innerHTML = toolbar + body;
+
+  const boxes = () => $$("#view-runs .rp-run");
+  const go = $("#rpGo");
+  const upd = () => {
+    RUNS_SELECTED = new Set(boxes().filter(b => b.checked).map(b => +b.value));
+    $$("#view-runs .rp-all").forEach(a => {
+      const mine = boxes().filter(b => b.dataset.k === a.dataset.k);
+      const on = mine.filter(b => b.checked).length;
+      a.checked = mine.length > 0 && on === mine.length;
+      a.indeterminate = on > 0 && on < mine.length;
+    });
+    const n = RUNS_SELECTED.size;
+    if (go) go.disabled = !n || isAnyRunning(LAST_STATUS);
+    const cnt = $("#rpCount");
+    if (cnt) cnt.textContent = n ? `Выбрано ${n} ${plural(n, "прогон", "прогона", "прогонов")}` : "Ничего не выбрано";
+  };
+
+  $$("#view-runs .rp-all").forEach(a => a.onchange = () => {
+    boxes().filter(b => b.dataset.k === a.dataset.k).forEach(b => { b.checked = a.checked; });
+    upd();
+  });
+  boxes().forEach(b => { b.onchange = upd; });
+  if ($("#rpBad")) {
+    $("#rpBad").onclick = () => {
+      const bad = new Set(groups.filter(g => g.bad).flatMap(g => g.runs.map(r => String(r.id))));
+      boxes().forEach(b => { if (bad.has(b.value)) b.checked = true; });
+      upd();
+    };
+  }
+  if ($("#rpNone")) {
+    $("#rpNone").onclick = () => {
+      boxes().forEach(b => { b.checked = false; });
+      upd();
+    };
+  }
+  if ($("#runsFrom")) $("#runsFrom").onchange = e => { RUNS_FILTER.from = e.target.value || ""; renderRuns(); };
+  if ($("#runsTo")) $("#runsTo").onchange = e => { RUNS_FILTER.to = e.target.value || ""; renderRuns(); };
+  if ($("#runsClearDates")) {
+    $("#runsClearDates").onclick = () => { RUNS_FILTER = { from: "", to: "" }; renderRuns(); };
+  }
+  if (go) {
+    go.onclick = async () => {
+      const ids = [...RUNS_SELECTED];
+      if (!ids.length) return;
+      go.disabled = true;
+      try {
+        const p = await post("/api/db/runs/delete", { ids, dry_run: true });
+        confirmBox(`Удалить ${ids.length} ${plural(ids.length, "прогон", "прогона", "прогонов")}?`,
+          `<p>Будет удалено: <span>объявлений целиком <b>${p.listings}</b></span><span>изменений <b>${p.events}</b></span>
+             <span>записей цен <b>${p.prices}</b></span><span>точек графика <b>${p.snapshots}</b></span>${p.unremoved ? `<span>вернётся в продажу <b>${p.unremoved}</b></span>` : ""}</p>
+           <p class="meta">Подробные журналы этих прогонов удалятся вместе с ними. История графиков пересчитается.
+             Резервная копия базы сохранится в database\\backups.</p>`,
+          "Удалить", async () => {
+            const r = await post("/api/db/runs/delete", { ids });
+            RUNS_SELECTED.clear();
+            toast("ok", `Удалено ${r.runs} ${plural(r.runs, "прогон", "прогона", "прогонов")}`,
+              `Объявлений: ${r.listings}, изменений: ${r.events}, точек графика: ${r.snapshots}. Копия: ${fileName(r.backup)}`);
+            await loadData();
+            await renderRuns();
+          });
+      } catch (e) {
+        toast("warn", "Не получилось", e.message);
+      } finally {
+        upd();
+      }
+    };
+  }
+  upd();
   $$("#view-runs [data-log]").forEach(b => b.onclick = () => openRunLog(+b.dataset.log));
   $$("#view-runs [data-continue-run]").forEach(b => b.onclick = () => continueRun({ run_id: +b.dataset.continueRun, source: b.dataset.src }, b));
 }
@@ -2188,7 +2307,12 @@ function initPurge() {
       await loadData();
       renderSettings();
     });
-  $("#btnPickRuns").onclick = () => pickRuns(from.value, to.value);
+  // TODO(1.10.x): удалить кнопку совместимости #btnPickRuns из Настроек
+  $("#btnPickRuns").onclick = () => {
+    RUNS_FILTER = { from: from.value || "", to: to.value || "" };
+    RUNS_SELECTED.clear();
+    setView("runs");
+  };
   $("#btnClearAll").onclick = () => confirmBox("Очистить всю базу?",
     `<p>Будут удалены <b>все</b> объявления, история цен, изменения, проверки рынка, прогоны, избранное и фото. Настройки поиска и круг останутся.</p>
      <p class="meta">Резервная копия базы с фото сохранится в database\\backups.</p>
@@ -3208,7 +3332,9 @@ function _formatSitesSummaryFromRes(res) {
   const subj = res?.resolution?.subject || res?.subject || "";
   const dn = reg.display_name || "Выбранная зона";
   const loc = subj && !dn.toLowerCase().includes(subj.toLowerCase()) ? `${dn} (${subj})` : dn;
-  return `✓ ${loc} · ЦИАН ${c.host || "www.cian.ru"} (${cReg}${cBox}) · Авито ${aSlug} (${aMode}) · Яндекс ${yPath}${yBox}`;
+  const mpVals = [c.max_pages, a.max_pages, y.max_pages];
+  const mpSfx = mpVals.some(Boolean) ? ` · лимит стр. ${mpVals.map(v => v || "—").join("/")}` : "";
+  return `✓ ${loc} · ЦИАН ${c.host || "www.cian.ru"} (${cReg}${cBox}) · Авито ${aSlug} (${aMode}) · Яндекс ${yPath}${yBox}${mpSfx}`;
 }
 
 function _wizSitesHtml(prefix, s) {
@@ -3223,14 +3349,14 @@ function _wizSitesHtml(prefix, s) {
     <div class="sites-auto-warnings hidden" id="${prefix}SitesAutoWarnings"></div>
     <div class="wiz-col" style="gap:8px">
       <label><span>ЦИАН (region / host)</span>
-        <div class="url-parse-row"><input type="number" id="${prefix}CianReg" value="${s?.cian?.region ?? ""}" data-regions="${esc(JSON.stringify(Array.isArray(s?.cian?.regions) ? s.cian.regions : []))}" data-bbox="${esc(JSON.stringify(cBox))}"><input type="text" id="${prefix}CianHost" value="${esc(s?.cian?.host || "www.cian.ru")}"></div>
+        <div class="url-parse-row"><input type="number" id="${prefix}CianReg" value="${s?.cian?.region ?? ""}" data-regions="${esc(JSON.stringify(Array.isArray(s?.cian?.regions) ? s.cian.regions : []))}" data-bbox="${esc(JSON.stringify(cBox))}" data-max-pages="${esc(s?.cian?.max_pages || "")}"><input type="text" id="${prefix}CianHost" value="${esc(s?.cian?.host || "www.cian.ru")}"></div>
         <div class="url-parse-row"><input type="text" id="${prefix}CianUrlIn" data-url-helper="1" placeholder="Вставьте ссылку поиска ЦИАН для авторазбора"><button type="button" class="btn-sec sm" data-wparse="cian">Разобрать</button></div>
       </label>
       <label><span>Авито (URL поиска)</span>
-        <div class="url-parse-row"><input type="text" id="${prefix}AvitoUrl" value="${esc(s?.avito?.search_url || "")}"><label style="display:flex;align-items:center;gap:4px;font-size:11px;white-space:nowrap"><input type="checkbox" id="${prefix}AvitoStrict" ${s?.avito?.strict_prefix !== false ? "checked" : ""}>строгий город</label><button type="button" class="btn-sec sm" data-wparse="avito">Разобрать</button></div>
+        <div class="url-parse-row"><input type="text" id="${prefix}AvitoUrl" value="${esc(s?.avito?.search_url || "")}" data-max-pages="${esc(s?.avito?.max_pages || "")}"><label style="display:flex;align-items:center;gap:4px;font-size:11px;white-space:nowrap"><input type="checkbox" id="${prefix}AvitoStrict" ${s?.avito?.strict_prefix !== false ? "checked" : ""}>строгий город</label><button type="button" class="btn-sec sm" data-wparse="avito">Разобрать</button></div>
       </label>
       <label><span>Яндекс (region_path / city_rgid)</span>
-        <div class="url-parse-row"><input type="text" id="${prefix}YandexPath" value="${esc(s?.yandex?.region_path || "")}" data-bbox="${esc(JSON.stringify(yBox))}"><input type="text" id="${prefix}YandexRgid" value="${esc(s?.yandex?.city_rgid || "")}" placeholder="rgid (необязат.)"></div>
+        <div class="url-parse-row"><input type="text" id="${prefix}YandexPath" value="${esc(s?.yandex?.region_path || "")}" data-bbox="${esc(JSON.stringify(yBox))}" data-max-pages="${esc(s?.yandex?.max_pages || "")}"><input type="text" id="${prefix}YandexRgid" value="${esc(s?.yandex?.city_rgid || "")}" placeholder="rgid (необязат.)"></div>
         <div class="url-parse-row"><input type="text" id="${prefix}YandexUrlIn" data-url-helper="1" placeholder="Вставьте ссылку поиска Яндекс Недвижимости"><button type="button" class="btn-sec sm" data-wparse="yandex">Разобрать</button></div>
       </label>
     </div>
@@ -3252,6 +3378,11 @@ function _bindWizSiteParse(root, prefix, onManual) {
   });
 }
 
+function _parseMaxPagesDataset(el) {
+  const n = parseInt(el?.dataset?.maxPages || "", 10);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 function _readWizSites(prefix) {
   let regions = [];
   try {
@@ -3260,37 +3391,55 @@ function _readWizSites(prefix) {
   } catch {}
   const cianBbox = _parseBboxDataset($(`#${prefix}CianReg`));
   const yandexBbox = _parseBboxDataset($(`#${prefix}YandexPath`));
-  return {
-    cian: {
-      region: parseInt($(`#${prefix}CianReg`)?.value, 10) || undefined,
-      regions: regions.length ? regions : null,
-      bbox: cianBbox,
-      host: ($(`#${prefix}CianHost`)?.value || "").trim() || "www.cian.ru",
-    },
-    avito: { search_url: ($(`#${prefix}AvitoUrl`)?.value || "").trim(), strict_prefix: !!$(`#${prefix}AvitoStrict`)?.checked },
-    yandex: { region_path: ($(`#${prefix}YandexPath`)?.value || "").trim(), city_rgid: ($(`#${prefix}YandexRgid`)?.value || "").trim(), bbox: yandexBbox },
+  const cianMp = _parseMaxPagesDataset($(`#${prefix}CianReg`));
+  const avitoMp = _parseMaxPagesDataset($(`#${prefix}AvitoUrl`));
+  const yandexMp = _parseMaxPagesDataset($(`#${prefix}YandexPath`));
+  const cian = {
+    region: parseInt($(`#${prefix}CianReg`)?.value, 10) || undefined,
+    regions: regions.length ? regions : null,
+    bbox: cianBbox,
+    host: ($(`#${prefix}CianHost`)?.value || "").trim() || "www.cian.ru",
   };
+  if (cianMp) cian.max_pages = cianMp;
+  const avito = { search_url: ($(`#${prefix}AvitoUrl`)?.value || "").trim(), strict_prefix: !!$(`#${prefix}AvitoStrict`)?.checked };
+  if (avitoMp) avito.max_pages = avitoMp;
+  const yandex = { region_path: ($(`#${prefix}YandexPath`)?.value || "").trim(), city_rgid: ($(`#${prefix}YandexRgid`)?.value || "").trim(), bbox: yandexBbox };
+  if (yandexMp) yandex.max_pages = yandexMp;
+  return { cian, avito, yandex };
 }
 
 function _applyResolvedToWiz(prefix, resolved) {
   if (!resolved) return;
   const s = resolved.sites || {};
+  const setMp = (el, val) => {
+    if (!el) return;
+    const n = parseInt(val, 10);
+    el.dataset.maxPages = Number.isFinite(n) && n > 0 ? String(n) : "";
+  };
   if (s.cian) {
-    if ($(`#${prefix}CianReg`)) {
-      $(`#${prefix}CianReg`).value = s.cian.region ?? "";
-      $(`#${prefix}CianReg`).dataset.regions = JSON.stringify(Array.isArray(s.cian.regions) ? s.cian.regions : []);
-      $(`#${prefix}CianReg`).dataset.bbox = JSON.stringify(Array.isArray(s.cian.bbox) && s.cian.bbox.length === 4 ? s.cian.bbox : null);
+    const el = $(`#${prefix}CianReg`);
+    if (el) {
+      el.value = s.cian.region ?? "";
+      el.dataset.regions = JSON.stringify(Array.isArray(s.cian.regions) ? s.cian.regions : []);
+      el.dataset.bbox = JSON.stringify(Array.isArray(s.cian.bbox) && s.cian.bbox.length === 4 ? s.cian.bbox : null);
+      if ("max_pages" in s.cian) setMp(el, s.cian.max_pages);
     }
     if ($(`#${prefix}CianHost`)) $(`#${prefix}CianHost`).value = s.cian.host || "www.cian.ru";
   }
   if (s.avito) {
-    if ($(`#${prefix}AvitoUrl`)) $(`#${prefix}AvitoUrl`).value = s.avito.search_url || "";
+    const el = $(`#${prefix}AvitoUrl`);
+    if (el) {
+      el.value = s.avito.search_url || "";
+      if ("max_pages" in s.avito) setMp(el, s.avito.max_pages);
+    }
     if ($(`#${prefix}AvitoStrict`)) $(`#${prefix}AvitoStrict`).checked = s.avito.strict_prefix !== false;
   }
   if (s.yandex) {
-    if ($(`#${prefix}YandexPath`)) {
-      $(`#${prefix}YandexPath`).value = s.yandex.region_path || "";
-      $(`#${prefix}YandexPath`).dataset.bbox = JSON.stringify(Array.isArray(s.yandex.bbox) && s.yandex.bbox.length === 4 ? s.yandex.bbox : null);
+    const el = $(`#${prefix}YandexPath`);
+    if (el) {
+      el.value = s.yandex.region_path || "";
+      el.dataset.bbox = JSON.stringify(Array.isArray(s.yandex.bbox) && s.yandex.bbox.length === 4 ? s.yandex.bbox : null);
+      if ("max_pages" in s.yandex) setMp(el, s.yandex.max_pages);
     }
     if ($(`#${prefix}YandexRgid`)) $(`#${prefix}YandexRgid`).value = s.yandex.city_rgid || "";
   }
@@ -4059,6 +4208,7 @@ function renderSources(status) {
       <span class="src-name"><i class="sdot ${k}"></i>${SRC[k]}</span><span class="src-state ${state}">${v ? STATE[state] || state : ""}</span>
       <span class="src-meta">${esc(meta)}</span>${contBtn}<span class="meter"><i style="width:${v ? (v.running ? Math.max(pct, 4) : 100) : 0}%"></i></span></label>`;
   }).join("");
+  syncRunButtons(LAST_STATUS);
 }
 
 async function poll() {
@@ -4066,6 +4216,7 @@ async function poll() {
     const s = await api(`/api/status?after=${jAfter}&lan_after=${lanAfter}`);
     LAST_STATUS = s.status || {};
     if (!$("#sources").matches(":hover")) renderSources(s.status);
+    else syncRunButtons(LAST_STATUS);
     for (const [k, v] of Object.entries(s.status)) {
       const st = v.running ? "running" : v.state;
       if (lastStates[k] === "running" && st !== "running") {
@@ -7030,12 +7181,19 @@ $("#btnRun").onclick = async () => {
   if (r.started.length) {
     Object.values(LAST_STATUS).forEach(st => { if (st && !st.running) st.can_continue = false; });
     Object.values(LASTRUN).forEach(st => { if (st) st.can_continue = false; });
+    r.started.forEach(k => {
+      LAST_STATUS[k] = { ...(LAST_STATUS[k] || {}), running: true, state: "running", can_continue: false };
+    });
     renderSources(LAST_STATUS);
     if (view === "runs") renderRuns();
     toast("ok", "Сбор запущен", r.started.map(k => SRC[k]).join(", "));
   } else toast("warn", "Уже идёт", "Выбранные сайты уже собираются");
 };
-$("#btnStop").onclick = () => { post("/api/stop", {}); toast("warn", "Останавливаю сбор", "Текущая страница будет дочитана"); };
+$("#btnStop").onclick = () => {
+  post("/api/stop", {});
+  syncRunButtons(LAST_STATUS);
+  toast("warn", "Останавливаю сбор", "Текущая страница будет дочитана");
+};
 $("#jToggle").onclick = () => { $("#journal").classList.toggle("collapsed"); $("#jDot").classList.add("hidden"); };
 if ($("#lanBtn")) $("#lanBtn").onclick = () => openLanModal();
 if ($("#lanHistBtn")) $("#lanHistBtn").onclick = () => toggleLanDrawer();

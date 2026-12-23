@@ -328,8 +328,13 @@ class RunManager:
             last_declared = saved.get("declared", row["declared"] if row else None)
             init_page = int(saved.get("page") or 0)
             init_pages = int(saved.get("pages") or ((row["pages"] if row else 0) or 0))
-            con.execute("UPDATE runs SET status='running', finished=NULL, message='' WHERE id=?", (run_id,))
-            con.commit()
+            db.retry_locked(
+                con,
+                lambda: (
+                    con.execute("UPDATE runs SET status='running', finished=NULL, message='' WHERE id=?", (run_id,)),
+                    con.commit(),
+                ),
+            )
 
         with self.lock:
             self._hydrated_db = str(db.DB_FILE)
@@ -458,8 +463,16 @@ class RunManager:
                         scraper.close()
                         scraper = None
                         rl.suppress_snapshots = True
-                        con.execute("UPDATE runs SET status='running', finished=NULL, message='' WHERE id=?", (run_id,))
-                        con.commit()
+                        try:
+                            db.retry_locked(
+                                con,
+                                lambda: (
+                                    con.execute("UPDATE runs SET status='running', finished=NULL, message='' WHERE id=?", (run_id,)),
+                                    con.commit(),
+                                ),
+                            )
+                        except Exception as db_exc:
+                            log.warning("Не удалось сбросить статус прогона №%s перед автоповтором: %s", run_id, db_exc)
                         err_txt = f"блокировка: {e}" if is_blocked else f"{type(e).__name__}: {e}"
                         cur_p = (self.status.get(source) or {}).get("page") or 0
                         where = f"с сохранённой позиции (шаг {cur_p})" if scraper_ckpt.get("_steps") else "с начала"
@@ -492,16 +505,31 @@ class RunManager:
             resume_json = build_resume_json() if can_continue else None
             total_reqs = base_requests + rl.requests
             fin_ts = db.now()
-            con.execute(
-                "UPDATE runs SET finished=?, status=?, pages=?, found=?, new=?, changed=?, removed=?, message=?, "
-                "declared=?, collected=?, requests=?, resume_state=? WHERE id=?",
-                (
-                    fin_ts, state, (self.status.get(source) or {}).get("page"), counts["found"], counts["new"],
-                    counts["changed"], removed, message, last_declared, len(seen), total_reqs, resume_json, run_id,
-                ),
-            )
-            con.commit()
-            con.close()
+            try:
+                db.retry_locked(
+                    con,
+                    lambda: (
+                        con.execute(
+                            "UPDATE runs SET finished=?, status=?, pages=?, found=?, new=?, changed=?, removed=?, message=?, "
+                            "declared=?, collected=?, requests=?, resume_state=? WHERE id=?",
+                            (
+                                fin_ts, state, (self.status.get(source) or {}).get("page"), counts["found"], counts["new"],
+                                counts["changed"], removed, message, last_declared, len(seen), total_reqs, resume_json, run_id,
+                            ),
+                        ),
+                        con.commit(),
+                    ),
+                )
+            except Exception as db_exc:
+                log.error("Не удалось сохранить итог прогона №%s (%s): %s\n%s", run_id, source, db_exc, traceback.format_exc())
+                try:
+                    con.rollback()
+                except Exception:
+                    pass
+            try:
+                con.close()
+            except Exception:
+                pass
             pr(state=state, message=message, finished=fin_ts, can_continue=can_continue, run_id=run_id, retry=0)
             if counts.get("details_skipped_far"):
                 lg(f"пропущены детали далёких городов: {counts['details_skipped_far']}")
@@ -515,7 +543,10 @@ class RunManager:
                 self._ease_delay_counts(total_captchas, total_bans, lg)
 
         if state != "stopped":
-            images.repair(db.connect, sources=[source], log=lg, stop=stop)
+            try:
+                images.repair(db.connect, sources=[source], log=lg, stop=stop)
+            except Exception as img_exc:
+                log.error("Не удалось догрузить фото для %s: %s", source, img_exc)
         with self.lock:
             self.runlogs.pop(source, None)
         rl.close()
@@ -694,9 +725,13 @@ class RunManager:
                     counts["details"] += 1
         item["zone"] = geo.classify(item, cfg["zone"], region=cfg.get("region"))
         item["excluded"] = rules.evaluate(item, f, region=cfg.get("region"))
-        res = db.upsert(con, item, run_id, baseline)
-        dedupe.assign(con, item["source"], item["source_id"])  # объединение с дублями на лету
-        con.commit()
+        def _persist():
+            r = db.upsert(con, item, run_id, baseline)
+            dedupe.assign(con, item["source"], item["source_id"])  # объединение с дублями на лету
+            con.commit()
+            return r
+
+        res = db.retry_locked(con, _persist)
         counts["found"] += 1
         if item["excluded"]:
             counts["excluded"] += 1

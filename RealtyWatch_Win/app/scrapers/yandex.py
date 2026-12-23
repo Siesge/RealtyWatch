@@ -90,7 +90,7 @@ class Yandex(Scraper):
             return None
         return (min_lat, max_lat, min_lon, max_lon)
 
-    def _page_url(self, index, price_min=None, price_max=None, category="flat"):
+    def _page_url(self, index, price_min=None, price_max=None, category="flat", rooms=None):
         f = self.cfg["filters"]
         lo = f.get("price_min") if price_min is None else price_min
         hi = f.get("price_max") if price_max is None else price_max
@@ -109,8 +109,10 @@ class Yandex(Scraper):
                 p.append(("lotAreaMin", f["plot_area_min"]))
             if f.get("plot_area_max") is not None:
                 p.append(("lotAreaMax", f["plot_area_max"]))
-        if category == "flat" and f.get("rooms"):
-            p += [("roomsTotal", r) for r in f["rooms"]]
+        if category == "flat":
+            r_list = rooms if rooms is not None else f.get("rooms")
+            if r_list:
+                p += [("roomsTotal", r) for r in r_list]
         bb = self._normalized_bbox()
         if bb is not None:
             p += [
@@ -158,8 +160,8 @@ class Yandex(Scraper):
 
         return self.fetch(via_http, via_browser)
 
-    def _load(self, index, price_min=None, price_max=None, category="flat"):
-        url = self._page_url(index, price_min=price_min, price_max=price_max, category=category)
+    def _load(self, index, price_min=None, price_max=None, category="flat", rooms=None):
+        url = self._page_url(index, price_min=price_min, price_max=price_max, category=category, rooms=rooms)
         st = self._fetch_state(url)
         if not st:
             self.snapshot_last("нет INITIAL_STATE")
@@ -189,23 +191,37 @@ class Yandex(Scraper):
         root_hi = int(f["price_max"]) if f.get("price_max") is not None else 500_000_000
         limit = self.site.get("max_pages", 80)
 
-        sig_params = list(inspect.signature(self._load).parameters.values())
+        load_params = inspect.signature(self._load).parameters
+        sig_params = list(load_params.values())
         accepts_bounds = (
             len(sig_params) >= 3
             or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig_params)
         )
-        accepts_cat = "category" in inspect.signature(self._load).parameters
+        accepts_cat = "category" in load_params
+        accepts_rooms = "rooms" in load_params
+        cfg_rooms = list(f.get("rooms") or []) if category == "flat" else []
 
-        def call_load(idx, lo, hi):
-            kw = {"category": category} if accepts_cat and category != "flat" else {}
-            if (not split_active and (lo, hi) == (root_lo, root_hi)) or not accepts_bounds:
+        def call_load(idx, lo, hi, room=None):
+            kw = {}
+            if accepts_cat and category != "flat":
+                kw["category"] = category
+            if accepts_rooms and room is not None:
+                kw["rooms"] = [room]
+            if (not split_active and room is None and (lo, hi) == (root_lo, root_hi)) or not accepts_bounds:
                 return self._load(idx, **kw)
             return self._load(idx, lo, hi, **kw)
 
+        def _parse_entry(r):
+            r_room = r[3] if len(r) >= 4 else None
+            return [int(r[0]), int(r[1]), int(r[2]), r_room]
+
+        def _ser_queue(q):
+            return [[e[0], e[1], e[2]] if e[3] is None else [e[0], e[1], e[2], e[3]] for e in q]
+
         if "ranges" in ck:
-            queue = [[int(r[0]), int(r[1]), int(r[2])] for r in ck["ranges"]]
+            queue = [_parse_entry(r) for r in ck["ranges"]]
         else:
-            queue = [[root_lo, root_hi, 0]]
+            queue = [[root_lo, root_hi, 0, None]]
         split_active = bool(ck.get("split_active", False))
         index = int(ck.get("index", 0))
         pages = int(ck.get("pages", 1))
@@ -218,14 +234,19 @@ class Yandex(Scraper):
         prev_ratio = (done_steps / planned_steps) if (split_active and planned_steps > 0 and done_steps <= planned_steps) else 0.0
         range_meta = dict(ck.get("range_meta") or {})
 
-        def _rkey(a, b):
-            return f"{a}:{b}"
+        def _rkey(a, b, room=None):
+            return f"{a}:{b}" if room is None else f"{a}:{b}:r{room}"
+
+        def _room_lbl(room):
+            if room is None:
+                return ""
+            return "студии" if str(room).upper() == "STUDIO" or room == 0 else f"{room}-к"
 
         def _save_ck(next_q, **extra):
             if not use_checkpoint:
                 return
             self.save_checkpoint(
-                ranges=next_q,
+                ranges=_ser_queue(next_q),
                 range_meta=range_meta,
                 split_active=extra.get("split_active", split_active),
                 index=extra.get("index", index),
@@ -243,17 +264,20 @@ class Yandex(Scraper):
                 self.log(f"продолжение со страницы {index + 1}" + (f" из {min(pages, limit)}" if pages > 1 else ""))
                 self.progress(page=index, pages=min(pages, limit), total=total)
             else:
-                cur_lo, cur_hi, _ = queue[0]
-                self.log(f"продолжение сбора (диапазон {cur_lo:,}–{cur_hi:,} ₽, страница {index + 1})".replace(",", " "))
+                cur_lo, cur_hi, _, cur_room = queue[0]
+                rm_sfx = f", {_room_lbl(cur_room)}" if cur_room is not None else ""
+                self.log(f"продолжение сбора (диапазон {cur_lo:,}–{cur_hi:,} ₽{rm_sfx}, страница {index + 1})".replace(",", " "))
                 self.progress(page=min(done_steps, max(done_steps, planned_steps)), pages=max(done_steps, planned_steps), total=total)
 
         while queue:
-            lo, hi, depth = queue[0]
-            rmeta = range_meta.get(_rkey(lo, hi)) or {}
-            range_lbl = f"[{lo:,}–{hi:,} ₽] ".replace(",", " ") if split_active else ""
+            lo, hi, depth, room = queue[0]
+            rkey = _rkey(lo, hi, room)
+            rmeta = range_meta.get(rkey) or {}
+            rm_sfx = f", {_room_lbl(room)}" if room is not None else ""
+            range_lbl = f"[{lo:,}–{hi:,} ₽{rm_sfx}] ".replace(",", " ") if (split_active or room is not None) else ""
             prefetched = None
             if index == 0:
-                offers, pager = call_load(0, lo, hi)
+                offers, pager = call_load(0, lo, hi, room=room)
                 r_total = pager.get("totalItems")
                 r_pages = pager.get("totalPages")
                 if not split_active:
@@ -264,7 +288,7 @@ class Yandex(Scraper):
                     if not offers and not r_pages:
                         done_steps += 1
                         queue.pop(0)
-                        range_meta.pop(_rkey(lo, hi), None)
+                        range_meta.pop(rkey, None)
                         pages = 1
                         planned_steps = done_steps if not queue else max(planned_steps, done_steps + len(queue))
                         prev_ratio = max(prev_ratio, done_steps / max(1, planned_steps))
@@ -290,6 +314,33 @@ class Yandex(Scraper):
                         or out_wide >= max(2, math.ceil(len(prices_p1) * 0.2))
                         or (out_exact >= max(3, math.ceil(len(prices_p1) * 0.25)) and out_far >= 2)
                     )
+                    can_room_split = (category == "flat" and room is None and len(cfg_rooms) > 1 and accepts_rooms)
+
+                    def _split_by_rooms(reason_txt):
+                        nonlocal split_active, queue, done_steps, planned_steps, prev_ratio
+                        was_split = split_active
+                        split_active = True
+                        range_meta.pop(rkey, None)
+                        room_entries = [[lo, hi, depth, r] for r in cfg_rooms]
+                        for r in cfg_rooms:
+                            range_meta[_rkey(lo, hi, r)] = {"parent_total": r_total, "plateau_streak": 0}
+                        queue = room_entries + queue[1:]
+                        done_steps += 1
+                        if not was_split:
+                            est = math.ceil((total or r_total or 0) / PER_PAGE) + 2
+                            planned_steps = max(planned_steps, est, done_steps + len(queue))
+                        else:
+                            planned_steps = max(planned_steps + len(room_entries) - 1, done_steps + len(queue))
+                        prev_ratio = max(prev_ratio, done_steps / max(1, planned_steps))
+                        self.progress(page=min(done_steps, planned_steps), pages=max(1, planned_steps), total=total)
+                        r_names = ", ".join(_room_lbl(r) for r in cfg_rooms)
+                        self.log(
+                            f"⚠ диапазон {lo:,}–{hi:,} ₽ ({reason_txt}, total={r_total}) — "
+                            f"разбиваю по комнатности ({r_names})".replace(",", " ")
+                        )
+                        _save_ck(queue, split_active=True, index=0, pages=1)
+                        self.wait()
+
                     if relaxed or all_out:
                         for o in offers:
                             oid = str(o.get("offerId"))
@@ -302,13 +353,16 @@ class Yandex(Scraper):
                             if o.get("offerType") == "SELL" and (category != "flat" or o.get("offerCategory") in (None, "APARTMENT")):
                                 yield self._normalize(o, default_pt=category)
                         p_span = f"{min(prices_p1):,}–{max(prices_p1):,} ₽" if prices_p1 else "—"
+                        if can_room_split:
+                            _split_by_rooms(f"цены вне диапазона {p_span}")
+                            continue
                         self.log(
-                            f"⚠ диапазон {lo:,}–{hi:,} ₽: Яндекс вернул цены вне диапазона ({p_span}), total={r_total} — "
+                            f"⚠ диапазон {lo:,}–{hi:,} ₽{rm_sfx}: Яндекс вернул цены вне диапазона ({p_span}), total={r_total} — "
                             f"пропускаю дальнейшее дробление и иду дальше".replace(",", " ")
                         )
                         done_steps += 1
                         queue.pop(0)
-                        range_meta.pop(_rkey(lo, hi), None)
+                        range_meta.pop(rkey, None)
                         pages = 1
                         planned_steps = done_steps if not queue else max(planned_steps, done_steps + len(queue))
                         prev_ratio = max(prev_ratio, done_steps / max(1, planned_steps))
@@ -339,11 +393,11 @@ class Yandex(Scraper):
                         mid = (lo + hi) // 2
                         was_split = split_active
                         split_active = True
-                        range_meta.pop(_rkey(lo, hi), None)
+                        range_meta.pop(rkey, None)
                         child_meta = {"parent_total": r_total, "plateau_streak": streak}
-                        range_meta[_rkey(lo, mid)] = dict(child_meta)
-                        range_meta[_rkey(mid + 1, hi)] = dict(child_meta)
-                        queue = [[lo, mid, depth + 1], [mid + 1, hi, depth + 1]] + queue[1:]
+                        range_meta[_rkey(lo, mid, room)] = dict(child_meta)
+                        range_meta[_rkey(mid + 1, hi, room)] = dict(child_meta)
+                        queue = [[lo, mid, depth + 1, room], [mid + 1, hi, depth + 1, room]] + queue[1:]
                         done_steps += 1
                         if not was_split:
                             est = math.ceil((total or r_total or 0) / PER_PAGE) + 2
@@ -353,7 +407,7 @@ class Yandex(Scraper):
                         prev_ratio = max(prev_ratio, done_steps / max(1, planned_steps))
                         self.progress(page=min(done_steps, planned_steps), pages=max(1, planned_steps), total=total)
                         self.log(
-                            f"диапазон {lo:,}–{hi:,} ₽: заявлено {r_total} объявлений (потолок {PAGE_CAP} стр. / {ITEM_CAP} шт.) — "
+                            f"диапазон {lo:,}–{hi:,} ₽{rm_sfx}: заявлено {r_total} объявлений (потолок {PAGE_CAP} стр. / {ITEM_CAP} шт.) — "
                             f"делю на {lo:,}–{mid:,} и {mid + 1:,}–{hi:,} ₽".replace(",", " ")
                         )
                         _save_ck(queue, split_active=True, index=0, pages=1)
@@ -363,8 +417,18 @@ class Yandex(Scraper):
                         f"ширина окна < {min_span:,} ₽" if span_narrow
                         else ("плато totalItems (2 деления подряд без снижения)" if plateau_hit else "максимальная глубина дробления")
                     )
+                    if can_room_split:
+                        for o in offers:
+                            oid = str(o.get("offerId"))
+                            if oid in ids:
+                                continue
+                            ids.add(oid)
+                            if o.get("offerType") == "SELL" and (category != "flat" or o.get("offerCategory") in (None, "APARTMENT")):
+                                yield self._normalize(o, default_pt=category)
+                        _split_by_rooms(stop_why)
+                        continue
                     self.log(
-                        f"⚠ диапазон {lo:,}–{hi:,} ₽ содержит {r_total} объявлений, но дальше дробить нельзя ({stop_why}) — "
+                        f"⚠ диапазон {lo:,}–{hi:,} ₽{rm_sfx} содержит {r_total} объявлений, но дальше дробить нельзя ({stop_why}) — "
                         f"читаю доступные {min(pages, limit)} стр.".replace(",", " ")
                     )
                 prefetched = (offers, pager)
@@ -375,14 +439,14 @@ class Yandex(Scraper):
                     offers, pager = prefetched
                     prefetched = None
                 else:
-                    offers, pager = call_load(index, lo, hi)
+                    offers, pager = call_load(index, lo, hi, room=room)
                 pages = pager.get("totalPages") or pages or 1
                 if not split_active:
                     total = pager.get("totalItems", total)
                 if not offers and index + 1 < pages:
                     self.log(f"{range_lbl}страница {index + 1}/{pages} пустая — повторяю")
                     self.wait()
-                    offers, pager = call_load(index, lo, hi)
+                    offers, pager = call_load(index, lo, hi, room=room)
                     if not offers:
                         self.empty_page(index + 1, pages)
                 done_steps += 1
@@ -424,7 +488,7 @@ class Yandex(Scraper):
                     if not stale_stop and index < pages:
                         truncated_by_limit = True
                     last_single_pages = pages
-                    range_meta.pop(_rkey(lo, hi), None)
+                    range_meta.pop(rkey, None)
                     next_queue = queue[1:]
                     _save_ck(next_queue, split_active=split_active,
                              index=0 if split_active else index,
@@ -438,7 +502,7 @@ class Yandex(Scraper):
                 if not is_range_done or len(queue) > 1:
                     self.wait()
             queue.pop(0)
-            range_meta.pop(_rkey(lo, hi), None)
+            range_meta.pop(rkey, None)
             if split_active:
                 index = 0
                 pages = 1

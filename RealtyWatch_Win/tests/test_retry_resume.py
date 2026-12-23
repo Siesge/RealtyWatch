@@ -675,6 +675,79 @@ class RetryAndResumeDbStateTests(Case):
         _wait_idle(self.mgr)
         self.assertEqual(captured.get("manual_resume"), ("running", None, ""))
 
+    def test_sqlite_locked_retries_upsert_and_guarantees_cleanup_on_final_update_failure(self):
+        import sqlite3
+
+        # 1) db.upsert дважды падает с database is locked -> retry с rollback() и item сохраняется
+        rows = listings("yandex", 1, seed=811)
+        orig_upsert = db.upsert
+        calls = {"upsert": 0}
+
+        def flaky_upsert(con_arg, item, run_id=None, baseline=0):
+            calls["upsert"] += 1
+            if calls["upsert"] <= 2:
+                raise sqlite3.OperationalError("database is locked")
+            return orig_upsert(con_arg, item, run_id, baseline)
+
+        class YOk(Yandex):
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def _load(self, index):
+                return [yandex_offer(rows[0])], {"totalPages": 1, "totalItems": 1}
+
+        runner.SCRAPERS["yandex"] = YOk
+        with patch.object(db, "upsert", side_effect=flaky_upsert), patch.object(db.time, "sleep", return_value=None):
+            self.mgr.start(["yandex"])
+            _wait_idle(self.mgr)
+
+        self.assertEqual(calls["upsert"], 3)
+        c = con()
+        self.assertEqual(c.execute("SELECT COUNT(*) FROM listings WHERE source='yandex'").fetchone()[0], 1)
+        c.close()
+
+        # 2) финальный UPDATE runs SET finished=... ВСЕГДА падает с database is locked ->
+        # поток НЕ умирает с зависшим "Идёт сбор": status.running=False, run_launch очищен
+        orig_connect = db.connect
+        final_update_attempts = {"n": 0}
+
+        class _LockedFinalCon:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, *args, **kwargs):
+                if isinstance(sql, str) and "UPDATE runs SET finished=" in sql:
+                    final_update_attempts["n"] += 1
+                    raise sqlite3.OperationalError("database is locked")
+                return self._inner.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        class YFailFinal(Yandex):
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def _load(self, index):
+                return [yandex_offer(rows[0])], {"totalPages": 1, "totalItems": 1}
+
+        runner.SCRAPERS["yandex"] = YFailFinal
+        with patch.object(db, "connect", side_effect=lambda *a, **kw: _LockedFinalCon(orig_connect(*a, **kw))), \
+                patch.object(db.time, "sleep", return_value=None):
+            self.mgr.start(["yandex"])
+            _wait_idle(self.mgr)
+
+        self.assertEqual(final_update_attempts["n"], 5)
+        self.assertFalse(self.mgr.any_running())
+        self.assertNotIn("yandex", self.mgr.run_launch)
+        self.assertNotEqual(self.mgr.snapshot()["status"]["yandex"].get("state"), "running")
+
 
 if __name__ == "__main__":
     unittest.main()
