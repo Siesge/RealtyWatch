@@ -188,3 +188,98 @@ class AvitoFarCityPrefilterTests(Case):
         self.assertIn("~60%", sc.incomplete_reason)
         self.assertIn("Макс. страниц", sc.incomplete_reason)
         self.assertIn("60", sc.incomplete_reason)
+
+    def test_should_skip_details_new_crimean_towns(self):
+        cfg = self._corridor_cfg(strict_prefix=False)
+        sc = Avito(cfg, lambda m: None, None, lambda **k: None)
+        reg = cfg["region"]
+        for far_slug in ("krasnoperekopsk", "armyansk", "schelkino"):
+            skip, got = sc.should_skip_details({"url": f"https://www.avito.ru/{far_slug}/kvartiry/123_9"}, region=reg)
+            self.assertEqual((skip, got), (True, far_slug), far_slug)
+
+    def test_multi_category_checkpoint_resumes_house_page_3_without_restarting_flat(self):
+        from app.net import Blocked
+
+        cfg = self._corridor_cfg(strict_prefix=False)
+        cfg["filters"]["property_types"] = ["flat", "house"]
+        cfg["sites"]["avito"]["max_pages"] = 60
+        settings.save(cfg)
+
+        flat_rows = listings("avito", 100, seed=51)
+        house_rows = listings("avito", 200, seed=52)
+        for i, r in enumerate(house_rows):
+            r["source_id"] = str(6_000_000_000 + i)
+
+        calls = []
+        ctl = {"failed": False}
+
+        class AMulti(Avito):
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def enrich(self, item):
+                return item
+
+            def _get_search_html(self, url, page=1):
+                cat = "house" if "doma_dachi_kottedzhi" in url else "flat"
+                calls.append((cat, page))
+                if cat == "house" and page == 3 and not ctl["failed"]:
+                    ctl["failed"] = True
+                    raise Blocked("сбой на house стр. 3")
+                pool = flat_rows if cat == "flat" else house_rows
+                chunk = pool[(page - 1) * 50: page * 50]
+                html = avito_page(chunk, len(pool))
+                self.http.last_text = html
+                return html
+
+        orig_scrapers = dict(runner.SCRAPERS)
+        runner.SCRAPERS["avito"] = AMulti
+        try:
+            mgr = runner.RunManager()
+            mgr._retry_pause = lambda retry_num, stop: None
+            mgr.start(["avito"])
+            import time
+            deadline = time.time() + 10.0
+            while mgr.any_running() and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(mgr.any_running())
+        finally:
+            runner.SCRAPERS.clear()
+            runner.SCRAPERS.update(orig_scrapers)
+
+        self.assertTrue(ctl["failed"])
+        self.assertEqual(calls.count(("flat", 1)), 1, f"flat перекачался с нуля: {calls}")
+        self.assertEqual(calls.count(("flat", 2)), 1)
+        self.assertEqual(calls.count(("house", 1)), 1)
+        self.assertEqual(calls.count(("house", 2)), 1)
+        self.assertEqual(calls.count(("house", 3)), 2, f"ожидался повтор ровно с house стр. 3: {calls}")
+        self.assertEqual(calls.count(("house", 4)), 1)
+        r = last_run()
+        self.assertEqual(r["status"], "done")
+
+    def test_multi_category_finish_prints_per_category_breakdown(self):
+        cfg = self._corridor_cfg(strict_prefix=False)
+        cfg["filters"]["property_types"] = ["flat", "house"]
+        cfg["sites"]["avito"]["max_pages"] = 60
+        settings.save(cfg)
+
+        sc = Avito(cfg, lambda m: None, None, lambda **k: None)
+        sc.runlog = type("_RL", (), {"line": lambda *a: None, "snapshot": lambda *a: None})()
+
+        def fake_gen(url, default_pt="flat", **kw):
+            ro = kw.get("result_out")
+            if default_pt == "flat":
+                ro.update(page=61, pages=210, limit=60, found=3000, declared=10500)
+            else:
+                ro.update(page=61, pages=72, limit=60, found=3000, declared=3600)
+            return iter(())
+
+        sc._listings_for_url = fake_gen
+        list(sc.listings())
+        self.assertFalse(sc.complete)
+        self.assertIn("flat 60/210 (~29%)", sc.incomplete_reason)
+        self.assertIn("house 60/72 (~83%)", sc.incomplete_reason)
+        self.assertIn("Макс. страниц", sc.incomplete_reason)

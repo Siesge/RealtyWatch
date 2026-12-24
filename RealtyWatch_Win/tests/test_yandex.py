@@ -426,7 +426,7 @@ class YandexPaginationSplitTests(Case):
 
     def test_plateau_and_stale_pages_stop_splitting_and_avoid_25_duplicate_pages(self):
         """Плато totalItems (2 деления подряд без снижения) останавливает деление,
-        а stale_pages завершает диапазон после 2 повторных страниц вместо 25."""
+        а stale_pages в размытом/плато-окне завершает диапазон после 4 повторных страниц (5 стр. вместо 25)."""
         cfg = settings.load()
         cfg["filters"]["price_min"] = 8_000_000
         cfg["filters"]["price_max"] = 12_000_000
@@ -470,8 +470,8 @@ class YandexPaginationSplitTests(Case):
 
         run("yandex", YPlateau)
         left_plateau_reqs = [(lo, hi, idx) for lo, hi, idx in reqs if lo == 8_000_000 and hi == 9_000_000]
-        self.assertEqual([idx for _, _, idx in left_plateau_reqs], [0, 1, 2],
-                         f"ожидалась остановка на 3-й странице из-за дублей, а не 25 стр.: {left_plateau_reqs}")
+        self.assertEqual([idx for _, _, idx in left_plateau_reqs], [0, 1, 2, 3, 4],
+                         f"ожидалась остановка на 5-й странице из-за 4 дублей подряд, а не 25 стр.: {left_plateau_reqs}")
         self.assertTrue(any("плато" in m for m in logs), f"нет предупреждения о плато: {logs}")
         self.assertTrue(any("уже собраны" in m for m in logs), f"нет лога о досрочном завершении stale-диапазона: {logs}")
 
@@ -479,6 +479,182 @@ class YandexPaginationSplitTests(Case):
         collected_ids = {r[0] for r in c.execute("SELECT source_id FROM listings WHERE source='yandex'")}
         c.close()
         self.assertTrue({str(62_000_000 + i) for i in range(10)}.issubset(collected_ids), "правая половина не собралась")
+
+    def test_normal_range_with_duplicate_first_two_pages_reads_all_pages(self):
+        """Обычный (не размытый) диапазон с дублирующимися свежими DATE_DESC на стр. 1–2
+        НЕ обрывается преждевременно — уникальные объявления со стр. 3–6 собираются полностью."""
+        cfg = settings.load()
+        cfg["filters"]["price_min"] = 8_000_000
+        cfg["filters"]["price_max"] = 14_000_000
+        settings.save(cfg)
+
+        dup_rows = listings("yandex", 20, seed=901)
+        for i, dr in enumerate(dup_rows):
+            dr["source_id"] = str(93_000_000 + i)
+            dr["price"] = 9_000_000 + i * 10_000
+        dup_offers = [yandex_offer(dr) for dr in dup_rows]
+
+        deep_rows = listings("yandex", 4, seed=902)
+        for i, dr in enumerate(deep_rows):
+            dr["source_id"] = str(94_000_000 + i)
+            dr["price"] = 9_500_000 + i * 20_000
+        deep_offers = [yandex_offer(dr) for dr in deep_rows]
+
+        right_pages = []
+
+        class YNormalDup(Yandex):
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def _load(self, index, price_min=None, price_max=None):
+                lo = self.cfg["filters"]["price_min"] if price_min is None else price_min
+                hi = self.cfg["filters"]["price_max"] if price_max is None else price_max
+                if (lo, hi) == (8_000_000, 14_000_000):
+                    return dup_offers, {"totalItems": 600, "totalPages": 25}
+                if lo == 8_000_000:
+                    return [], {"totalItems": 0, "totalPages": 0}
+                right_pages.append(index)
+                if index in (0, 1, 2):
+                    return dup_offers, {"totalItems": 120, "totalPages": 6}
+                if index == 5:
+                    return deep_offers, {"totalItems": 120, "totalPages": 6}
+                return dup_offers, {"totalItems": 120, "totalPages": 6}
+
+        run("yandex", YNormalDup)
+        self.assertEqual(right_pages, [0, 1, 2, 3, 4, 5])
+        c = con()
+        got_ids = {r[0] for r in c.execute("SELECT source_id FROM listings WHERE source='yandex'")}
+        c.close()
+        self.assertTrue({str(94_000_000 + i) for i in range(4)}.issubset(got_ids))
+
+    def test_dense_1room_splits_by_area_and_bbox_with_checkpoint_resume(self):
+        """Густое 1-к окно > 500 дополнительно делится по площади (areaMin/areaMax) и bbox,
+        собирая объекты сверх потолка 500 с дедупликацией и сохранением чекпоинта."""
+        cfg = settings.load()
+        cfg["filters"]["rooms"] = [1]
+        cfg["filters"]["price_min"] = 5_760_000
+        cfg["filters"]["price_max"] = 6_000_000
+        cfg["filters"]["area_min"] = 30
+        cfg["filters"]["area_max"] = 70
+        cfg["sites"]["yandex"]["bbox"] = [44.80, 45.25, 33.45, 34.40]
+        settings.save(cfg)
+
+        def make_o(oid, price, area=40.0):
+            row = listings("yandex", 1, seed=910 + int(oid) % 40)[0]
+            row["source_id"] = str(oid)
+            row["price"] = price
+            row["rooms"] = 1
+            row["area"] = area
+            o = yandex_offer(row)
+            o["roomsTotal"] = 1
+            return o
+
+        shared = make_o("950000", 5_850_000, 45.0)
+        area_small = [shared, make_o("950001", 5_820_000, 32.0), make_o("950002", 5_840_000, 38.0)]
+        bbox_left = [shared, make_o("950003", 5_880_000, 55.0)]
+        bbox_right = [make_o("950004", 5_900_000, 62.0)]
+        dense = [make_o(f"9510{i:02d}", 5_800_000 + i * 5000, 40.0) for i in range(20)]
+
+        reqs = []
+        fail_state = {"done": False}
+        logs = []
+
+        class YAreaBbox(Yandex):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                orig_log = self.log
+                self.log = lambda m: (logs.append(m), orig_log(m))[1]
+
+                def fake_get(url, **gkw):
+                    qs = parse_qs(urlsplit(url).query)
+                    amin = int(float(qs["areaMin"][0])) if "areaMin" in qs else None
+                    amax = int(float(qs["areaMax"][0])) if "areaMax" in qs else None
+                    left_lon = float(qs["leftLongitude"][0]) if "leftLongitude" in qs else None
+                    right_lon = float(qs["rightLongitude"][0]) if "rightLongitude" in qs else None
+                    reqs.append((amin, amax, left_lon, right_lon))
+                    # Делим цену до узкого окна -> area 30–50 (ok) и 50–70 (всё ещё >500 -> делит bbox!)
+                    if (amin, amax) == (30, 50):
+                        st = _make_state(area_small, len(area_small), 1)
+                    elif (amin, amax) == (50, 70) and left_lon is not None and right_lon is not None and (right_lon - left_lon) < 0.6:
+                        if left_lon < 33.8:
+                            if not fail_state["done"]:
+                                fail_state["done"] = True
+                                raise Blocked("сбой на левой половине bbox")
+                            st = _make_state(bbox_left, len(bbox_left), 1)
+                        else:
+                            st = _make_state(bbox_right, len(bbox_right), 1)
+                    else:
+                        st = _make_state(dense, 1500, 25)
+                    return SimpleNamespace(text=f"<script>window.INITIAL_STATE={json.dumps(st)};</script>", status_code=200, url=url)
+
+                self.http.get = fake_get
+
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+        self.mgr._retry_pause = lambda retry_num, stop: None
+        runner.SCRAPERS["yandex"] = YAreaBbox
+        self.mgr.start(["yandex"])
+        _wait_idle(self.mgr)
+
+        self.assertTrue(fail_state["done"])
+        self.assertTrue(any("делю по площади" in m for m in logs), f"нет лога деления по площади: {logs}")
+        self.assertTrue(any("делю bbox пополам" in m for m in logs), f"нет лога деления bbox: {logs}")
+        c = con()
+        got_ids = {r[0] for r in c.execute("SELECT source_id FROM listings WHERE source='yandex'")}
+        c.close()
+        self.assertTrue({"950000", "950001", "950002", "950003", "950004"}.issubset(got_ids))
+
+    def test_multi_category_checkpoint_skips_completed_flat_on_retry(self):
+        """Мультикатегорийный чекпоинт Яндекса: при сбое на house повтор НЕ перекачивает flat."""
+        cfg = settings.load()
+        cfg["filters"]["property_types"] = ["flat", "house"]
+        settings.save(cfg)
+
+        flat_o = yandex_offer(listings("yandex", 1, seed=920)[0])
+        flat_o["offerId"] = "960001"
+        house_o = yandex_offer(listings("yandex", 1, seed=921)[0])
+        house_o["offerId"] = "960002"
+        house_o["offerCategory"] = "HOUSE"
+        house_o["house"] = {"houseType": "HOUSE"}
+
+        calls = []
+        ctl = {"failed": False}
+
+        class YMulti(Yandex):
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def _load(self, index, price_min=None, price_max=None, category="flat", rooms=None,
+                      area_min=None, area_max=None, bbox=None):
+                calls.append((category, index))
+                if category == "house" and not ctl["failed"]:
+                    ctl["failed"] = True
+                    raise Blocked("временный сбой на house")
+                if category == "flat":
+                    return [flat_o], {"totalItems": 1, "totalPages": 1}
+                return [house_o], {"totalItems": 1, "totalPages": 1}
+
+        self.mgr._retry_pause = lambda retry_num, stop: None
+        runner.SCRAPERS["yandex"] = YMulti
+        self.mgr.start(["yandex"])
+        _wait_idle(self.mgr)
+
+        self.assertEqual(calls.count(("flat", 0)), 1, f"flat перекачивалась повторно: {calls}")
+        self.assertEqual(calls.count(("house", 0)), 2, f"house должна повториться ровно 1 раз: {calls}")
+        c = con()
+        got = {r[0]: r[1] for r in c.execute("SELECT source_id, property_type FROM listings WHERE source='yandex'")}
+        c.close()
+        self.assertEqual(got, {"960001": "flat", "960002": "house"})
 
     def test_single_outlier_price_does_not_trigger_relaxed_skip(self):
         """Одиночное объявление с ценой вне поддиапазона не должно ложно отбрасывать весь поддиапазон."""

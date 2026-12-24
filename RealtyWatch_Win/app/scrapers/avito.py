@@ -348,22 +348,122 @@ class Avito(Scraper):
         if len(cats) == 1 and cats[0][0] == "flat":
             yield from self._listings_for_url(cats[0][1], "flat")
             return
-        seen_all = set()
-        for kind, url in cats:
-            self.log(f"категория Авито: {kind}")
-            for item in self._listings_for_url(url, kind, use_checkpoint=False, external_seen=seen_all):
-                yield item
+        if self.checkpoint.get("pass_finished"):
+            self.checkpoint.clear()
+        done_cats = list(self.checkpoint.get("done_categories") or [])
+        active_cat = self.checkpoint.get("active_category")
+        cat_ck = dict(self.checkpoint.get("cat_ck") or {})
+        cat_stats = dict(self.checkpoint.get("cat_stats") or {})
+        seen_all = set(self.checkpoint.get("seen_all") or ())
+        limit = self.site.get("max_pages", 60)
 
-    def _listings_for_url(self, base_url, default_pt="flat", use_checkpoint=True, external_seen=None):
-        ck = self.checkpoint if use_checkpoint else {}
-        if use_checkpoint and ck.get("pass_finished"):
+        def _persist_multi(next_active, next_cat_ck):
+            self.save_checkpoint(
+                done_categories=list(done_cats),
+                active_category=next_active,
+                cat_ck=dict(next_cat_ck),
+                cat_stats=dict(cat_stats),
+                seen_all=sorted(seen_all),
+            )
+
+        for kind, url in cats:
+            if kind in done_cats:
+                self.log(f"категория Авито: {kind} — уже собрана, пропускаю")
+                continue
+            if active_cat != kind:
+                cat_ck = {}
+                active_cat = kind
+                _persist_multi(active_cat, cat_ck)
+            self.log(f"категория Авито: {kind}")
+            res_holder = {}
+            for item in self._listings_for_url(
+                url,
+                kind,
+                use_checkpoint=True,
+                external_seen=seen_all,
+                ck_state=cat_ck,
+                on_save=lambda st, k=kind: _persist_multi(k, st),
+                defer_finish=True,
+                result_out=res_holder,
+            ):
+                yield item
+            cat_stats[kind] = dict(res_holder)
+            done_cats.append(kind)
+            active_cat = None
+            cat_ck = {}
+            _persist_multi(None, {})
+
+        # Информативный отчёт о покрытии по каждой категории
+        incomplete_parts = []
+        all_parts = []
+        total_decl = 0
+        has_decl = False
+        has_limit_trunc = False
+        max_lim = limit
+        for kind, _ in cats:
+            st = cat_stats.get(kind) or {}
+            pg_next = int(st.get("page") or 1)
+            pgs = int(st.get("pages") or 1)
+            lim = int(st.get("limit") or limit)
+            read = min(max(0, pg_next - 1), pgs)
+            decl = st.get("declared")
+            found = int(st.get("found") or 0)
+            max_lim = max(max_lim, lim)
+            if decl is not None:
+                has_decl = True
+                total_decl += int(decl)
+            pct = round(100.0 * read / pgs) if pgs else 0
+            part = f"{kind} {read}/{pgs} (~{pct}%)"
+            all_parts.append(part)
+            if pg_next <= pgs:
+                incomplete_parts.append(part)
+                if pgs > lim:
+                    has_limit_trunc = True
+            elif decl is None:
+                incomplete_parts.append(f"{kind}: нет числа объявлений")
+            elif found == 0 and decl > 0:
+                incomplete_parts.append(f"{kind}: 0/{decl}")
+
+        self.declared = total_decl if has_decl else None
+        self.runlog.line(f"выдача по категориям: {', '.join(all_parts)}; собрано уникальных {len(seen_all)}")
+        if incomplete_parts:
+            self.complete = False
+            self.incomplete_reason = (
+                ", ".join(incomplete_parts)
+                + (f" — увеличьте «Макс. страниц» (сейчас {max_lim}) для полного покрытия" if has_limit_trunc else "")
+            )
+            self.log(f"⚠ выдача неполная: {self.incomplete_reason} — снятие объявлений не проверяется")
+        else:
+            self.complete = True
+            self.incomplete_reason = ""
+        self.checkpoint["pass_finished"] = True
+
+    def _listings_for_url(self, base_url, default_pt="flat", use_checkpoint=True, external_seen=None,
+                          ck_state=None, on_save=None, defer_finish=False, result_out=None):
+        ck = ck_state if ck_state is not None else (self.checkpoint if use_checkpoint else {})
+        if ck_state is None and use_checkpoint and ck.get("pass_finished"):
             ck.clear()
         page = int(ck.get("page", 1))
         pages = int(ck.get("pages", 1))
         limit = self.site.get("max_pages", 60)
-        seen = set(ck.get("seen") or ()) if use_checkpoint else (external_seen if external_seen is not None else set())
+        seen = set(ck.get("seen") or ())
+        if external_seen is not None and not seen:
+            seen = set()
         declared = ck.get("declared")
         prefix = self._region_prefix()
+
+        def _save_cat(p_val, pgs_val, decl_val, seen_set):
+            if not use_checkpoint:
+                return
+            payload = dict(page=p_val, pages=pgs_val, declared=decl_val, seen=sorted(seen_set))
+            if on_save is not None:
+                ck.clear()
+                ck.update(payload)
+                ck["_steps"] = 1
+                on_save(ck)
+            else:
+                self.save_checkpoint(**payload)
+
         if page > 1:
             self.log(f"продолжение со страницы {page}" + (f" из {min(pages, limit)}" if pages > 1 else ""))
             self.progress(page=page - 1, pages=min(pages, limit), total=declared)
@@ -394,7 +494,7 @@ class Avito(Scraper):
                 item = (self._from_list(card, prefix, default_pt=default_pt) if card is not None else None) or (self._from_ld(offer, prefix, default_pt=default_pt) if offer else None)
                 if item and offer and not item.get("price"):
                     item["price"] = to_int(offer.get("price"))
-                if item and item["source_id"] not in page_seen:
+                if item and item["source_id"] not in page_seen and (external_seen is None or item["source_id"] not in external_seen):
                     batch.append(item)
                 page_seen.add(sid)
             self.progress(page=page, pages=min(pages, limit), total=count or declared)
@@ -407,15 +507,15 @@ class Avito(Scraper):
             seen = page_seen
             if not entries:
                 page = pages + 1
-                if use_checkpoint:
-                    self.save_checkpoint(page=page, pages=pages, declared=declared, seen=sorted(seen))
+                _save_cat(page, pages, declared, seen)
                 break
             page += 1
-            if use_checkpoint:
-                self.save_checkpoint(page=page, pages=pages, declared=declared, seen=sorted(seen))
+            _save_cat(page, pages, declared, seen)
             if page <= pages and page <= limit:
                 self.wait()
-        if use_checkpoint:
+        if result_out is not None:
+            result_out.update(page=page, pages=pages, limit=limit, found=len(seen), declared=declared)
+        if not defer_finish and use_checkpoint:
             self.finish(page, pages, limit, len(seen), declared)
             ck["pass_finished"] = True
 
