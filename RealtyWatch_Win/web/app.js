@@ -191,10 +191,87 @@ const optNumVal = sel => {
   return Number.isFinite(n) ? n : null;
 };
 
+const DEFAULT_ROOM_OPTIONS = [
+  { value: "1", label: "1 к", title: "Однокомнатные" },
+  { value: "2", label: "2 к", title: "Двухкомнатные" },
+  { value: "3", label: "3 к", title: "Трёхкомнатные" },
+];
+const ROOM_TITLES = {
+  "0": "Студии",
+  "1": "Однокомнатные",
+  "2": "Двухкомнатные",
+  "3": "Трёхкомнатные",
+  "4": "Четырёхкомнатные",
+  "5": "Пятикомнатные",
+  "6+": "6 и более комнат",
+  "none": "Без указания комнат",
+};
+const ROOM_ORDER = ["0", "1", "2", "3", "4", "5", "6+", "none"];
+let ROOM_OPTIONS = [], ROOMS_ALL = true, ROOMS_SELECTED = null;
+
+const roomBucket = r => {
+  if (r == null || r === "" || !Number.isFinite(+r) || +r < 0) return "none";
+  const n = Math.trunc(+r);
+  return n >= 6 ? "6+" : String(n);
+};
+const normalizeRoomToken = v => {
+  if (v == null || v === "") return "none";
+  const s = String(v).trim().toLowerCase();
+  if (s === "6+") return "6+";
+  if (s === "none" || s === "null") return "none";
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return n >= 6 ? "6+" : String(Math.trunc(n));
+};
+const roomChipLabel = v => (v === "0" ? "Ст." : v === "6+" ? "6+ к" : v === "none" ? "Б/к" : `${v} к`);
+const roomChipShort = v => (v === "0" ? "Ст." : v === "6+" ? "6+к" : v === "none" ? "Б/к" : `${v}к`);
+function isRoomsAllState(s) {
+  if (!s || s.roomsAll === true || !Array.isArray(s.rooms) || !s.rooms.length) return true;
+  if (s.roomsAll === undefined && s.rooms.length === 3) {
+    const vals = s.rooms.map(x => String(x));
+    if (["1", "2", "3"].every(v => vals.includes(v))) return true;
+  }
+  return false;
+}
+function computeRoomOptionsFromAll(rows) {
+  const counts = {};
+  for (const r of (rows || [])) {
+    const b = roomBucket(r.rooms);
+    counts[b] = (counts[b] || 0) + 1;
+  }
+  const out = [];
+  for (const v of ROOM_ORDER) {
+    if (!counts[v]) continue;
+    out.push({ value: v, label: roomChipLabel(v), title: ROOM_TITLES[v] || roomChipLabel(v), count: counts[v] });
+  }
+  return out;
+}
+function renderRoomFilters(options) {
+  const box = $("#fRooms");
+  if (!box) return;
+  const list = Array.isArray(options) && options.length ? options : DEFAULT_ROOM_OPTIONS;
+  ROOM_OPTIONS = list;
+  const sig = list.map(o => `${o.value}:${o.count ?? ""}`).join("|") + `|${ROOMS_ALL ? "A" : [...(ROOMS_SELECTED || [])].sort().join(",")}`;
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  box.innerHTML = list.map(opt => {
+    const isChecked = ROOMS_ALL || (ROOMS_SELECTED ? ROOMS_SELECTED.has(opt.value) : true);
+    const tip = opt.title || ROOM_TITLES[opt.value] || opt.label || roomChipLabel(opt.value);
+    const lbl = opt.label || roomChipLabel(opt.value);
+    return `<label title="${esc(tip)}"><input type="checkbox" name="rooms" value="${esc(opt.value)}"${isChecked ? " checked" : ""}><span>${esc(lbl)}</span></label>`;
+  }).join("");
+  if (typeof fitToolbar === "function") fitToolbar._sig = "";
+}
+
 // ---------- данные: объявления → объекты ----------
 async function loadData() {
-  ALL = await api("/api/listings");
+  const [rows, meta] = await Promise.all([
+    api("/api/listings"),
+    api("/api/filters/meta").catch(() => null),
+  ]);
+  ALL = rows;
   buildObjects();
+  renderRoomFilters(meta && Array.isArray(meta.rooms) ? meta.rooms : computeRoomOptionsFromAll(ALL));
   if (view === "changes") { await renderChanges(); return; }
   if (view === "imports") {
     renderHeader([]);
@@ -202,6 +279,7 @@ async function loadData() {
     else await renderImports();
     return;
   }
+  renderPresets();
   render();
   if (view === "dashboard") renderDashboard();
 }
@@ -218,6 +296,7 @@ function applyListingUpdates(updatedRows) {
   }
   for (const r of upd.values()) ALL.push(r);
   buildObjects();
+  renderRoomFilters(computeRoomOptionsFromAll(ALL));
   if (typeof CH_DATA !== "undefined" && CH_DATA && Array.isArray(CH_DATA.ev)) {
     const oidByKey = new Map(updatedRows.map(r => [key(r), r.object_id]));
     for (const e of CH_DATA.ev) {
@@ -393,7 +472,7 @@ const checked = name => $$(`input[name=${name}]:checked`).map(i => i.value);
 
 function readFilters() {
   return {
-    src: checked("src"), zones: checked("zone"), rooms: checked("rooms").map(Number),
+    src: checked("src"), zones: checked("zone"), rooms: checked("rooms"), roomsAll: ROOMS_ALL,
     pmin: parseFloat($("#fPmin").value) * 1e6, pmax: parseFloat($("#fPmax").value) * 1e6,
     amin: parseFloat($("#fAmin").value),
     kmin: parseFloat($("#fKmin").value), kmax: parseFloat($("#fKmax").value),
@@ -413,7 +492,7 @@ function matchObject(o, f, { ignoreZone = false, allowRemoved = false } = {}) {
   const pt = o.property_type || "flat";
   return o.sources.some(s => f.src.includes(s)) && (ignoreZone || f.zones.includes(o.zone)) &&
     (!f.propType || pt === f.propType) &&
-    (pt !== "flat" || o.rooms == null || !f.rooms.length || f.rooms.includes(o.rooms)) &&
+    (f.roomsAll || !f.rooms.length || f.rooms.includes(roomBucket(o.rooms))) &&
     !(f.pmin && o.price < f.pmin) && !(f.pmax && o.price > f.pmax) && !(f.amin && o.area < f.amin) &&
     (!Number.isFinite(f.kmin) || (o.kitchen_area != null && o.kitchen_area >= f.kmin)) &&
     (!Number.isFinite(f.kmax) || (o.kitchen_area != null && o.kitchen_area <= f.kmax)) &&
@@ -4315,7 +4394,7 @@ function renderSources(status) {
     const retryPart = v && v.running && v.retry ? ` · повтор ${v.retry}/${v.retry_max || 5}` : "";
     const meta = !v ? "ещё не запускался"
       : paused ? `⏸ ограничение IP — пауза до ${new Date(v.paused_until).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}, задержка ${v.delay ? v.delay.join("–") + " с" : "увеличена"}`
-      : v.running ? `стр. ${v.page || 0} из ${v.pages || "?"}${retryPart} · найдено ${v.found}${v.details ? ` · карточек ${v.details}` : ""}`
+      : v.running ? `стр. ${v.page || 0} из ${v.pages || "?"}${retryPart}${v.note ? ` · ${v.note}` : ""} · найдено ${v.found}${v.details ? ` · карточек ${v.details}` : ""}`
       : v.message || "";
     const tip = `${SRC[k]}: переключатель включает сайт в сбор — и для кнопки «Запустить», и для автообновления.` +
       (v && v.finished ? `
@@ -7029,7 +7108,7 @@ const TB_FOLD = [["fNewBox", "fPropTypeBox", "fStateBox", "fSortBox"], ["fRenoBo
 function fitToolbar() {
   const [top, row] = $$("#filters .tb-row");
   if (!row || !row.clientWidth) return;  // панель скрыта — мерить нечего
-  const sig = `${row.clientWidth}|${top.clientWidth}|${$("#zc-A").textContent.length}|${$("#zc-B").textContent.length}|${$("#zc-C").textContent.length}|${$("#likeCount").textContent.length}|${$("#hideCount").textContent.length}|${$("#hideNew").hidden ? 0 : $("#hideNew").textContent.length}|${$("#fSortBox").classList.contains("hidden") ? 1 : 0}|${String(EXPORT_PICK.size).length}`;
+  const sig = `${row.clientWidth}|${top.clientWidth}|${$("#zc-A").textContent.length}|${$("#zc-B").textContent.length}|${$("#zc-C").textContent.length}|${$$("#fRooms input").length}|${$("#likeCount").textContent.length}|${$("#hideCount").textContent.length}|${$("#hideNew").hidden ? 0 : $("#hideNew").textContent.length}|${$("#fSortBox").classList.contains("hidden") ? 1 : 0}|${String(EXPORT_PICK.size).length}`;
   if (fitToolbar._sig === sig) return;
   fitToolbar._sig = sig;
   const over = r => {
@@ -7091,7 +7170,7 @@ function setView(v) {
 
 function serializeFilters() {
   return {
-    src: checked("src"), zones: checked("zone"), rooms: checked("rooms"),
+    src: checked("src"), zones: checked("zone"), rooms: checked("rooms"), roomsAll: ROOMS_ALL,
     pmin: $("#fPmin").value, pmax: $("#fPmax").value, amin: $("#fAmin").value,
     kmin: $("#fKmin").value, kmax: $("#fKmax").value,
     ymin: $("#fYmin").value, ymax: $("#fYmax").value,
@@ -7106,7 +7185,18 @@ function applyFilterState(s) {
   if (!s || typeof s !== "object") return;
   if (Array.isArray(s.src)) $$('input[name="src"]').forEach(i => i.checked = s.src.includes(i.value));
   if (Array.isArray(s.zones)) $$('input[name="zone"]').forEach(i => i.checked = s.zones.includes(i.value));
-  if (Array.isArray(s.rooms)) $$('input[name="rooms"]').forEach(i => i.checked = s.rooms.includes(i.value));
+  if (isRoomsAllState(s)) {
+    ROOMS_ALL = true;
+    ROOMS_SELECTED = null;
+    $$('input[name="rooms"]').forEach(i => i.checked = true);
+  } else {
+    const toks = s.rooms.map(normalizeRoomToken).filter(Boolean);
+    ROOMS_ALL = false;
+    ROOMS_SELECTED = new Set(toks);
+    $$('input[name="rooms"]').forEach(i => i.checked = ROOMS_SELECTED.has(i.value));
+  }
+  const fRoomsEl = $("#fRooms");
+  if (fRoomsEl) fRoomsEl.dataset.sig = "";
   $("#fPmin").value = s.pmin ?? "";
   $("#fPmax").value = s.pmax ?? "";
   $("#fAmin").value = s.amin ?? "";
@@ -7154,7 +7244,8 @@ function savePresetsList(list) {
 
 function sameFilterState(a, b) {
   const norm = s => JSON.stringify({
-    src: [...(s.src || [])].sort(), zones: [...(s.zones || [])].sort(), rooms: [...(s.rooms || [])].sort(),
+    src: [...(s.src || [])].sort(), zones: [...(s.zones || [])].sort(),
+    rooms: isRoomsAllState(s) ? "*" : [...new Set((s.rooms || []).map(normalizeRoomToken).filter(Boolean))].sort(),
     pmin: String(s.pmin || ""), pmax: String(s.pmax || ""), amin: String(s.amin || ""),
     kmin: String(s.kmin || ""), kmax: String(s.kmax || ""),
     ymin: String(s.ymin || ""), ymax: String(s.ymax || ""),
@@ -7171,7 +7262,7 @@ function suggestPresetName(s) {
   if (s.hiddenOnly) parts.push("Скрытые");
   if (s.manual) parts.push("Объединённые");
   if (s.zones && s.zones.length && s.zones.length < 3) parts.push(s.zones.map(z => ZONE_SHORT[z]).join("+"));
-  if (s.rooms && s.rooms.length && s.rooms.length < 3) parts.push(s.rooms.map(r => `${r}к`).join(", "));
+  if (!isRoomsAllState(s) && s.rooms && s.rooms.length) parts.push(s.rooms.map(x => normalizeRoomToken(x) || String(x)).map(roomChipShort).join(", "));
   if (s.pmax) parts.push(`до ${s.pmax} млн`);
   else if (s.pmin) parts.push(`от ${s.pmin} млн`);
   if (s.amin) parts.push(`от ${s.amin} м²`);
@@ -7248,7 +7339,11 @@ function resetFilters() {
   clearTimeout(_filterTimer);
   EVENT_FOCUS = null;
   // по умолчанию всё включено, кроме посёлков, «без координат», «объединённых», «Избранного» и «Скрытых»; «исключить дизлайки» — включено
+  ROOMS_ALL = true;
+  ROOMS_SELECTED = null;
   $$("#filters input[type=checkbox]").forEach(i => i.checked = !(i.value === "C" || i.id === "fManual" || ["fNoCoords", "fLiked", "fHidden"].includes(i.id)));
+  const fRoomsEl = $("#fRooms");
+  if (fRoomsEl) fRoomsEl.dataset.sig = "";
   $("#fPmin").value = $("#fPmax").value = $("#fAmin").value = $("#fKmin").value = $("#fKmax").value = $("#fYmin").value = $("#fYmax").value = $("#fText").value = "";
   $("#fReno").value = $("#fNew").value = ""; if ($("#fPropType")) $("#fPropType").value = ""; $("#fState").value = "pass"; $("#fSort").value = "new";
   saveFilterState();
@@ -7276,6 +7371,17 @@ $("#fLiked").addEventListener("input", () => { if ($("#fLiked").checked) $("#fHi
 let _filterTimer = null;
 $("#filters").addEventListener("input", e => {
   if (e.target.closest("#presetBar")) return;
+  if (e.target.name === "rooms") {
+    const allInputs = $$('#fRooms input[name="rooms"]');
+    const checkedVals = allInputs.filter(i => i.checked).map(i => i.value);
+    if (allInputs.length > 0 && checkedVals.length === allInputs.length) {
+      ROOMS_ALL = true;
+      ROOMS_SELECTED = null;
+    } else {
+      ROOMS_ALL = false;
+      ROOMS_SELECTED = new Set(checkedVals);
+    }
+  }
   if (EVENT_FOCUS && e.target.id !== "fSort") EVENT_FOCUS = null;
   saveFilterState();
   renderPresets();

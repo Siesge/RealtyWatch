@@ -94,11 +94,130 @@ def _listings_for_keys(con, keys):
     return _format_listings(rows, hist, liked, disliked, notes, merged_keys, primaries, auto_map, have_img, imp_notes)
 
 
-@app.get("/api/listings")
-def listings():
+ROOM_TITLES = {
+    "0": "Студии",
+    "1": "Однокомнатные",
+    "2": "Двухкомнатные",
+    "3": "Трёхкомнатные",
+    "4": "Четырёхкомнатные",
+    "5": "Пятикомнатные",
+    "6+": "6 и более комнат",
+    "none": "Без указания комнат",
+}
+
+
+def _rooms_meta(con):
+    """Фактические доступные варианты комнат в текущей БД сессии (0=Ст., 1..5, 6+, none=NULL)."""
+    rows = con.execute("SELECT rooms, COUNT(*) AS cnt FROM listings GROUP BY rooms").fetchall()
+    exact = {}
+    six_plus = 0
+    null_cnt = 0
+    raw_rooms = set()
+    total = 0
+    for r in rows:
+        cnt = int(r["cnt"] or 0)
+        total += cnt
+        val = r["rooms"]
+        if val is None:
+            null_cnt += cnt
+            continue
+        try:
+            rv = int(val)
+        except (TypeError, ValueError):
+            null_cnt += cnt
+            continue
+        if rv < 0:
+            null_cnt += cnt
+            continue
+        raw_rooms.add(rv)
+        if rv >= 6:
+            six_plus += cnt
+        else:
+            exact[rv] = exact.get(rv, 0) + cnt
+    buckets = []
+    if 0 in exact:
+        buckets.append({"value": "0", "label": "Ст.", "title": ROOM_TITLES["0"], "count": exact[0]})
+    for k in range(1, 6):
+        if k in exact:
+            buckets.append({"value": str(k), "label": f"{k} к", "title": ROOM_TITLES[str(k)], "count": exact[k]})
+    if six_plus > 0:
+        buckets.append({"value": "6+", "label": "6+ к", "title": ROOM_TITLES["6+"], "count": six_plus})
+    if null_cnt > 0:
+        buckets.append({"value": "none", "label": "Б/к", "title": ROOM_TITLES["none"], "count": null_cnt})
+    return {
+        "rooms": buckets,
+        "available_rooms": [b["value"] for b in buckets],
+        "raw_rooms": sorted(raw_rooms),
+        "has_null_rooms": null_cnt > 0,
+        "total": total,
+    }
+
+
+def _rooms_sql_clause(rooms):
+    """Строит SQL-условие для фильтра rooms (поддерживает 0, 1..5, '6+', 'none'/'null' и списки int)."""
+    if rooms is None:
+        return "", []
+    if isinstance(rooms, str):
+        raw_tokens = [t.strip() for t in rooms.split(",") if t.strip()]
+    elif isinstance(rooms, (list, tuple, set)):
+        raw_tokens = list(rooms)
+    else:
+        raw_tokens = [rooms]
+    if not raw_tokens:
+        return "", []
+    exact = []
+    parts = []
+    want_six_plus = False
+    want_null = False
+    for tok in raw_tokens:
+        if tok is None:
+            want_null = True
+            continue
+        s = str(tok).strip().lower()
+        if not s:
+            continue
+        if s == "6+":
+            want_six_plus = True
+        elif s in ("none", "null"):
+            want_null = True
+        else:
+            try:
+                n = int(s)
+            except ValueError:
+                continue
+            if n >= 0 and n not in exact:
+                exact.append(n)
+    if exact:
+        parts.append(f"rooms IN ({','.join('?' * len(exact))})")
+    if want_six_plus:
+        parts.append("rooms >= 6")
+    if want_null:
+        parts.append("rooms IS NULL")
+    if not parts:
+        return "", []
+    return f"({' OR '.join(parts)})", exact
+
+
+@app.get("/api/filters/meta")
+def filters_meta():
+    """Метаданные фильтров по текущей БД сессии (динамические кнопки комнат и т.д.)."""
     con = db.connect()
     try:
-        rows = [dict(r) for r in con.execute("SELECT * FROM listings ORDER BY first_seen DESC")]
+        return _rooms_meta(con)
+    finally:
+        con.close()
+
+
+@app.get("/api/listings")
+def listings(rooms=None):
+    where_sql, params = _rooms_sql_clause(rooms)
+    con = db.connect()
+    try:
+        sql = "SELECT * FROM listings"
+        if where_sql:
+            sql += f" WHERE {where_sql}"
+        sql += " ORDER BY first_seen DESC"
+        rows = [dict(r) for r in con.execute(sql, params)]
         hist = {}
         for r in con.execute("SELECT source, source_id, ts, price FROM price_history ORDER BY ts"):
             hist.setdefault((r["source"], str(r["source_id"])), []).append([r["ts"], r["price"]])

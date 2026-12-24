@@ -320,7 +320,7 @@ class YandexPaginationSplitTests(Case):
 
     def test_degenerate_identical_price_over_500_stops_splitting_and_marks_partial(self):
         """Защита от зацикливания: если >500 объявлений имеют строго одну и ту же цену (lo == hi),
-        дробление останавливается, а finish() честно помечает прогон partial (500 < 95% от 600)."""
+        дробление останавливается, а finish() честно помечает прогон partial (500 < 90% от 600)."""
         cfg = settings.load()
         cfg["filters"]["price_min"] = 10_000_000
         cfg["filters"]["price_max"] = 10_000_004  # узкий интервал: за 3 шага доходит до lo == hi == 10_000_000
@@ -1004,7 +1004,7 @@ class YandexPaginationSplitTests(Case):
                 if category == "house":
                     return house_offers, {"totalItems": 5, "totalPages": 1}
                 if ctl["flat_incomplete"]:
-                    return flat_offers[:18], {"totalItems": 20, "totalPages": 1}  # 90% < 95% -> partial
+                    return flat_offers[:17], {"totalItems": 20, "totalPages": 1}  # 85% < 90% -> partial
                 return flat_offers, {"totalItems": 20, "totalPages": 1}
 
         runner.SCRAPERS["yandex"] = YPartialCat
@@ -1034,6 +1034,163 @@ class YandexPaginationSplitTests(Case):
         _wait_idle(self.mgr)
         self.assertEqual(calls.count(("flat", 0)), 1)
         self.assertEqual(calls.count(("house", 0)), 1)
+
+    def test_yandex_min_coverage_is_090(self):
+        """Яндекс: MIN_COVERAGE = 0.90 (94/100 -> done, 85/100 -> partial)."""
+        self.assertEqual(Yandex.MIN_COVERAGE, 0.90)
+        cfg = settings.load()
+        cfg["filters"]["rooms"] = [1]
+        cfg["filters"]["price_min"] = 4_000_000
+        cfg["filters"]["price_max"] = 10_000_000
+        settings.save(cfg)
+
+        rows = listings("yandex", 100, seed=960)
+        for i, r in enumerate(rows):
+            r["source_id"] = f"9600{i:03d}"
+        offers = [yandex_offer(r) for r in rows]
+
+        ctl = {"n": 94}
+
+        class YCov(Yandex):
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def _load(self, index, price_min=None, price_max=None):
+                return offers[:ctl["n"]], {"totalItems": 100, "totalPages": 1}
+
+        run("yandex", YCov)
+        self.assertEqual(last_run()["status"], "done")
+
+        ctl["n"] = 85
+        run("yandex", YCov)
+        self.assertEqual(last_run()["status"], "partial")
+
+    def test_honest_split_progress_estimates_windows_without_n_plus_one_creep(self):
+        """При split_active=True знаменатель прогресса оценивается по окнам очереди
+        (без постоянного N/N+1), остаётся монотонным и передаёт note со счётчиком окон."""
+        cfg = settings.load()
+        cfg["filters"]["rooms"] = [1]
+        cfg["filters"]["price_min"] = 4_000_000
+        cfg["filters"]["price_max"] = 12_000_000
+        settings.save(cfg)
+
+        progress_log = []
+
+        class YProg(Yandex):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                orig = self.progress
+
+                def track(**pkw):
+                    if "page" in pkw and "pages" in pkw:
+                        progress_log.append((pkw["page"], pkw["pages"], pkw.get("note", "")))
+                    return orig(**pkw)
+
+                self.progress = track
+
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def _load(self, index, price_min=None, price_max=None):
+                lo = self.cfg["filters"]["price_min"] if price_min is None else price_min
+                hi = self.cfg["filters"]["price_max"] if price_max is None else price_max
+                if (lo, hi) == (4_000_000, 12_000_000):
+                    o = yandex_offer(listings("yandex", 1, seed=1)[0])
+                    return [o] * 20, {"totalItems": 600, "totalPages": 25}
+                # Каждый из 2 дочерних диапазонов: 5 страниц (100 объявлений)
+                items = []
+                for i in range(20):
+                    row = listings("yandex", 1, seed=200 + i)[0]
+                    row["source_id"] = f"p{lo}_{index}_{i}"
+                    row["price"] = (lo + hi) // 2
+                    items.append(yandex_offer(row))
+                return items, {"totalItems": 100, "totalPages": 5}
+
+        run("yandex", YProg)
+        self.assertGreaterEqual(len(progress_log), 10)
+        # Первый split сразу оценивает >= 10 шагов (а не len(queue)=2 -> 3)
+        self.assertGreaterEqual(progress_log[0][1], 10, f"слишком малая оценка: {progress_log[0]}")
+        self.assertTrue(any("окон:" in note for _, _, note in progress_log), progress_log)
+        pages_seq = [p for p, _, _ in progress_log]
+        ratios = [p / tot for p, tot, _ in progress_log]
+        self.assertEqual(pages_seq, sorted(pages_seq))
+        for i in range(1, len(ratios)):
+            self.assertGreaterEqual(ratios[i] + 1e-9, ratios[i - 1], f"{progress_log[i-1]} -> {progress_log[i]}")
+        self.assertEqual(progress_log[-1][0], progress_log[-1][1])
+
+    def test_repeat_pass_idle_detector_stops_early_without_affecting_fresh_run(self):
+        """На повторном проходе (pass_finished -> continue) 4 окна подряд без новых offerId
+        досрочно завершают проход. На обычном первом проходе (без prior_ids) детектор НЕ срабатывает."""
+        cfg = settings.load()
+        cfg["filters"]["rooms"] = [1]
+        cfg["filters"]["price_min"] = 4_000_000
+        cfg["filters"]["price_max"] = 10_000_000
+        settings.save(cfg)
+
+        rows = listings("yandex", 50, seed=970)
+        for i, r in enumerate(rows):
+            r["source_id"] = f"7700{i:03d}"
+            r["price"] = 4_500_000 + i * 100_000
+        dup_pool = [yandex_offer(r) for r in rows]
+        prior_ids = [r["source_id"] for r in rows]
+        logs = []
+        calls = []
+
+        class YRepeat(Yandex):
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def _load(self, index, price_min=None, price_max=None):
+                lo = self.cfg["filters"]["price_min"] if price_min is None else price_min
+                hi = self.cfg["filters"]["price_max"] if price_max is None else price_max
+                calls.append((lo, hi, index))
+                return dup_pool[:5], {"totalItems": 52, "totalPages": 1}
+
+        # Повторный проход с очередью из 8 окон, каждое возвращает уже известные offerId
+        y = YRepeat(cfg, logs.append, None, lambda **k: None)
+        queue_8 = [[4_000_000 + i * 500_000, 4_499_999 + i * 500_000, 2] for i in range(8)]
+        y.set_checkpoint({
+            "ranges": queue_8,
+            "split_active": True,
+            "index": 0,
+            "pages": 1,
+            "total": 52,
+            "done_steps": 0,
+            "planned_steps": 8,
+            "ids": [],
+            "prior_ids": prior_ids,
+        })
+        list(y.listings())
+        self.assertEqual(len(calls), Yandex.REPEAT_IDLE_WINDOWS, f"должно остановиться ровно после 4 пустых окон: {calls}")
+        self.assertTrue(any("досрочно" in m for m in logs), logs)
+        self.assertTrue(y.complete, f"50/52 (~96% >= 90%) должно считаться done: {y.incomplete_reason}")
+
+        # Обычный первый проход (без prior_ids): те же 8 окон проходятся ПОЛНОСТЬЮ
+        logs.clear()
+        calls.clear()
+        y_fresh = YRepeat(cfg, logs.append, None, lambda **k: None)
+        y_fresh.set_checkpoint({
+            "ranges": queue_8,
+            "split_active": True,
+            "index": 0,
+            "pages": 1,
+            "total": 52,
+            "done_steps": 0,
+            "planned_steps": 8,
+            "ids": [],
+        })
+        list(y_fresh.listings())
+        self.assertEqual(len(calls), 8, "обычный первый проход не должен обрываться детектором холостого хода")
+        self.assertFalse(any("досрочно" in m for m in logs), logs)
 
 
 class YandexBboxTests(Case):

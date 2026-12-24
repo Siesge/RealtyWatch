@@ -1,5 +1,6 @@
 """ЦИАН: JSON API поиска (HTTP) или состояние страницы выдачи (браузер)."""
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -11,6 +12,8 @@ from urllib.parse import urlencode
 from .. import db, geo, net, rules
 from ..net import Blocked, IpBanned
 from .base import Scraper, to_float, to_int, ts_to_iso
+
+log = logging.getLogger("realtywatch")
 
 API = "https://api.cian.ru/search-offers/v2/search-offers-desktop/"
 PAGE_SIZE = 28
@@ -544,16 +547,26 @@ class Cian(Scraper):
             con.close()
 
     def _save_repairs_ts(self):
+        con = None
         try:
             con = db.connect()
-            try:
+
+            def _write():
                 con.execute("INSERT OR REPLACE INTO meta VALUES('cian_repairs_ts', ?)", (str(time.time()),))
                 con.execute("INSERT OR REPLACE INTO meta VALUES('cian_in_main_ver', ?)", (IN_MAIN_VER,))
                 con.commit()
-            finally:
+
+            db.retry_locked(con, _write)
+        except sqlite3.Error as e:
+            log.warning("ЦИАН: не удалось сохранить cian_repairs_ts в meta: %s", e)
+            if con is not None:
+                try:
+                    con.rollback()
+                except sqlite3.Error:
+                    pass
+        finally:
+            if con is not None:
                 con.close()
-        except sqlite3.Error:
-            pass
 
     def _check_geo_sanity(self, coord_samples, regs):
         """После сбора проверяет, не ушли ли все объявления далеко от зоны поиска (признак неверного region ID)."""
@@ -620,26 +633,42 @@ class Cian(Scraper):
                 yield from self._listings_multi_region(regs, limit, want_flat, sub_types, coord_samples)
             else:
                 if want_flat:
-                    mode_kind = ck.get("cian_mode")
-                    if mode_kind == "incremental":
-                        known = ck.get("known") or self._known_repairs() or {}
-                        self._known_extra_ids = set(ck.get("known_extra_ids") or ())
-                        gen = self._listings_incremental(limit, known)
-                    elif mode_kind == "full":
-                        gen = self._listings_full(limit)
+                    if ck.get("flat_done"):
+                        self.complete = bool(ck.get("flat_complete", True))
+                        self.incomplete_reason = ck.get("flat_incomplete_reason", "")
+                        self.declared = ck.get("flat_declared")
+                        self.skip_missing_ids = set(ck.get("flat_skip_missing") or ())
                     else:
-                        known = self._known_repairs()
-                        if known:
-                            ck["cian_mode"] = "incremental"
-                            ck["known"] = known
-                            ck["known_extra_ids"] = sorted(getattr(self, "_known_extra_ids", set()))
+                        mode_kind = ck.get("cian_mode")
+                        if mode_kind == "incremental":
+                            known = ck.get("known") or self._known_repairs() or {}
+                            self._known_extra_ids = set(ck.get("known_extra_ids") or ())
                             gen = self._listings_incremental(limit, known)
-                        else:
-                            ck["cian_mode"] = "full"
+                        elif mode_kind == "full":
                             gen = self._listings_full(limit)
-                    for item in gen:
-                        self._record_coord(item, coord_samples)
-                        yield item
+                        else:
+                            known = self._known_repairs()
+                            if known:
+                                ck["cian_mode"] = "incremental"
+                                ck["known"] = known
+                                ck["known_extra_ids"] = sorted(getattr(self, "_known_extra_ids", set()))
+                                gen = self._listings_incremental(limit, known)
+                            else:
+                                ck["cian_mode"] = "full"
+                                gen = self._listings_full(limit)
+                        for item in gen:
+                            self._record_coord(item, coord_samples)
+                            yield item
+                        if sub_types:
+                            self.save_checkpoint(
+                                flat_done=True,
+                                flat_complete=self.complete,
+                                flat_incomplete_reason=self.incomplete_reason,
+                                flat_declared=self.declared,
+                                flat_skip_missing=sorted(self.skip_missing_ids),
+                                active_category="suburban",
+                                done_categories=["flat"],
+                            )
                 if sub_types:
                     for item in self._listings_suburban(limit, sub_types, finish_run=not want_flat):
                         self._record_coord(item, coord_samples)
@@ -647,26 +676,58 @@ class Cian(Scraper):
         finally:
             if coord_samples:
                 self._check_geo_sanity(coord_samples, regs)
-        ck["pass_finished"] = True
+        self.save_checkpoint(pass_finished=True, active_category="done")
 
     def _listings_multi_region(self, regs, limit, want_flat, sub_types, coord_samples):
         """Последовательно обходит несколько region ID (на стыке субъектов РФ), дедуплицируя объявления."""
-        seen = set()
-        total_sum = 0
-        total_known = True
-        any_truncated = False
-        max_pages_hit = 1
-        max_next_page = 1
+        ck = self.checkpoint
+        mck = dict(ck.get("multi") or {})
+        seen = set(mck.get("seen") or ())
+        total_sum = int(mck.get("total_sum", 0))
+        total_known = bool(mck.get("total_known", True))
+        any_truncated = bool(mck.get("any_truncated", False))
+        max_pages_hit = int(mck.get("max_pages_hit", 1))
+        max_next_page = int(mck.get("max_next_page", 1))
+        done_flat_regs = [str(x) for x in (mck.get("done_flat_regs") or [])]
+        done_sub_regs = [str(x) for x in (mck.get("done_sub_regs") or [])]
+        cur_flat = dict(mck.get("cur_flat") or {})
+        cur_sub = dict(mck.get("cur_sub") or {})
+
+        def _save_multi(active_cat="flat"):
+            mck.update(
+                seen=sorted(seen),
+                total_sum=total_sum,
+                total_known=total_known,
+                any_truncated=any_truncated,
+                max_pages_hit=max_pages_hit,
+                max_next_page=max_next_page,
+                done_flat_regs=list(done_flat_regs),
+                done_sub_regs=list(done_sub_regs),
+                cur_flat=dict(cur_flat) if cur_flat else None,
+                cur_sub=dict(cur_sub) if cur_sub else None,
+            )
+            done_cats = [f"flat:{x}" for x in done_flat_regs] + [f"sub:{x}" for x in done_sub_regs]
+            self.save_checkpoint(multi=dict(mck), active_category=active_cat, done_categories=done_cats)
 
         if want_flat:
             self.repairs = {}
             self.skip_missing_ids = set()
             for rid in regs:
+                rid_s = str(rid)
+                if rid_s in done_flat_regs:
+                    continue
                 self._active_region = rid
                 try:
-                    page = 1
-                    pages = 1
-                    r_total = None
+                    if cur_flat and str(cur_flat.get("rid")) == rid_s:
+                        page = max(1, int(cur_flat.get("next_page", 1)))
+                        pages = max(1, int(cur_flat.get("pages", 1)))
+                        r_total = cur_flat.get("r_total")
+                        if page > 1:
+                            self.log(f"продолжение региона {rid}: страница {page}/{pages}")
+                    else:
+                        page = 1
+                        pages = 1
+                        r_total = None
                     while page <= pages and page <= limit:
                         offers, tot = self._load(page, None)
                         if tot is not None:
@@ -685,6 +746,8 @@ class Cian(Scraper):
                         if not offers:
                             break
                         page += 1
+                        cur_flat = {"rid": rid_s, "next_page": page, "pages": pages, "r_total": r_total}
+                        _save_multi(active_cat=f"flat:{rid_s}")
                         if page <= pages and page <= limit:
                             self.wait()
                     if page <= pages:
@@ -693,19 +756,39 @@ class Cian(Scraper):
                     max_next_page = max(max_next_page, page)
                     if r_total is not None:
                         total_sum += int(r_total)
+                    if rid_s not in done_flat_regs:
+                        done_flat_regs.append(rid_s)
+                    cur_flat = {}
+                    _save_multi(active_cat="suburban" if sub_types else "flat_done")
                 finally:
                     self._active_region = None
 
         if sub_types:
             for rid in regs:
+                rid_s = str(rid)
+                if rid_s in done_sub_regs:
+                    continue
                 self._active_region = rid
+                init_sub = dict(cur_sub.get("state") or {}) if cur_sub and str(cur_sub.get("rid")) == rid_s else {}
+
+                def _save_sub_for_reg(st, r_key=rid_s):
+                    nonlocal cur_sub
+                    cur_sub = {"rid": r_key, "state": dict(st)}
+                    _save_multi(active_cat=f"sub:{r_key}")
+
                 try:
-                    for item in self._listings_suburban(limit, sub_types, finish_run=False):
+                    for item in self._listings_suburban(
+                        limit, sub_types, finish_run=False, state_init=init_sub, on_save=_save_sub_for_reg
+                    ):
                         sid = str(item["source_id"])
                         if sid not in seen:
                             seen.add(sid)
                             self._record_coord(item, coord_samples)
                             yield item
+                    if rid_s not in done_sub_regs:
+                        done_sub_regs.append(rid_s)
+                    cur_sub = {}
+                    _save_multi(active_cat="sub_done")
                 finally:
                     self._active_region = None
 
@@ -716,11 +799,37 @@ class Cian(Scraper):
         elif sub_types:
             self.finish(max_next_page, max_pages_hit, limit, len(seen), None)
 
-    def _listings_suburban(self, limit, object_types, finish_run=False):
-        page = 1
-        pages = 1
-        seen = set()
-        total = None
+    def _listings_suburban(self, limit, object_types, finish_run=False, ck_key="suburban", state_init=None, on_save=None):
+        st = dict(state_init if state_init is not None else (self.checkpoint.get(ck_key) or {}))
+        page = max(1, int(st.get("next_page", 1)))
+        pages = max(1, int(st.get("pages", 1)))
+        seen = set(st.get("seen") or ())
+        total = st.get("total")
+        if st.get("done"):
+            if finish_run:
+                self.finish(page, pages, limit, len(seen), total)
+            return
+
+        def _persist(next_p, done=False):
+            payload = {
+                "next_page": next_p,
+                "pages": pages,
+                "seen": sorted(seen),
+                "total": total,
+                "done": bool(done),
+            }
+            if on_save is not None:
+                on_save(payload)
+            else:
+                kw = {ck_key: payload, "active_category": "suburban"}
+                if done:
+                    kw["done_categories"] = ["suburban"]
+                self.save_checkpoint(**kw)
+
+        if page > 1:
+            self.log(f"продолжение загородной ЦИАН: страница {page}/{pages}")
+            if finish_run:
+                self.progress(page=min(page - 1, pages), pages=min(pages, limit), total=total)
         while page <= pages and page <= limit:
             offers, tot = self._load(page, kind="suburban", object_types=object_types)
             if tot is not None:
@@ -732,11 +841,15 @@ class Cian(Scraper):
                 if sid not in seen:
                     seen.add(sid)
                     yield self._normalize(o, in_main=True, default_pt="house")
+            if finish_run:
+                self.progress(page=min(page, min(pages, limit)), pages=min(pages, limit), total=total)
             if not offers:
                 break
             page += 1
+            _persist(page, done=False)
             if page <= pages and page <= limit:
                 self.wait()
+        _persist(page, done=True)
         if finish_run:
             self.finish(page, pages, limit, len(seen), total)
 
@@ -789,6 +902,10 @@ class Cian(Scraper):
             done_repairs.add(code)
             ck["done_repairs"] = sorted(done_repairs)
             ck.pop("cur_rep", None)
+            self.save_checkpoint(
+                done_repairs=sorted(done_repairs),
+                done_categories=[f"repair:{c}" for c in sorted(done_repairs)],
+            )
         # 2. Основная выдача — все квартиры, в том числе те, где вид ремонта не указан
         ids = set(ck.get("main_ids") or ())
         total = ck.get("main_total", first[None][1])
@@ -806,6 +923,7 @@ class Cian(Scraper):
                 )
             ck["main_done"] = True
             ck["last_pages"] = list(self.last_pages)
+            self.save_checkpoint(main_done=True, last_pages=list(self.last_pages), active_category="main_done")
         last = tuple(ck.get("last_pages") or self.last_pages)
         # Пришло в выдаче по ремонту, но не в основной: в поиске объявление есть, терять его незачем
         for sid, o in extra.items():
@@ -854,6 +972,7 @@ class Cian(Scraper):
                 )
             ck["main_done"] = True
             ck["last_pages"] = list(self.last_pages)
+            self.save_checkpoint(main_done=True, last_pages=list(self.last_pages), active_category="main_done")
         last = tuple(ck.get("last_pages") or self.last_pages)
         self.repairs = {sid: int(code) for sid, code in known.items() if code in REPAIR}
         inc_repairs = {sid: int(code) for sid, code in (ck.get("inc_repairs") or {}).items()}
@@ -908,6 +1027,10 @@ class Cian(Scraper):
                 done_rep_codes.add(code)
                 ck["inc_done_repairs"] = sorted(done_rep_codes)
                 ck.pop("inc_cur_rep", None)
+                self.save_checkpoint(
+                    inc_done_repairs=sorted(done_rep_codes),
+                    done_categories=[f"inc_repair:{c}" for c in sorted(done_rep_codes)],
+                )
         for _, o in main_offers:
             yield self._normalize(o, in_main=True)
         for sid, o in extra_offers.items():

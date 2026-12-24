@@ -212,6 +212,7 @@ svg:not(.leaflet-zoom-animated) { width: 18px; height: 18px; fill: none; stroke:
 .seg input { display: none; }
 .seg span { display: flex; align-items: center; gap: 7px; height: 32px; padding: 0 12px; border-radius: 8px; color: var(--muted); font-weight: 700; font-size: 13px; transition: all .15s; white-space: nowrap; }
 .seg.small span { padding: 0 10px; }
+#fRooms { flex-wrap: wrap; }
 .seg span em { font-style: normal; font-weight: 600; font-size: 11.5px; opacity: .75; }
 .seg input:checked + span { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(0, 0, 0, .08), 0 2px 8px -4px rgba(0, 0, 0, .15); }
 .zdot, .sdot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
@@ -252,6 +253,7 @@ svg:not(.leaflet-zoom-animated) { width: 18px; height: 18px; fill: none; stroke:
 .tb-row.tight .toggle { width: 36px; padding: 0; justify-content: center; }
 .tb-row.tight .toggle span { display: none; }
 .tb-row.tight .check.wide span { display: none; }
+.tb-row.tight #fRooms span { padding: 0 7px; font-size: 12.5px; }
 .tb-row.tight .like-toggle b { display: none; }
 .like-toggle b { font-weight: inherit; }
 .toggle { display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); font-weight: 700; color: var(--ink-2); }

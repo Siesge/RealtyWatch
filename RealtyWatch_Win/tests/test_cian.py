@@ -822,5 +822,151 @@ class CianRegionAndBboxSafety(unittest.TestCase):
         self.assertEqual(self.log, [], "объявления внутри зоны C не должны вызывать предупреждение")
 
 
+class CianCheckpointReliabilityTests(unittest.TestCase):
+    def setUp(self):
+        isolate(self)
+        self.log = []
+
+    def _offer(self, cid):
+        o = cian_offer(listings("cian", 1)[0])
+        o["cianId"] = cid
+        return o
+
+    def test_suburban_checkpoint_saves_and_resumes_from_saved_page(self):
+        cfg = settings.load()
+        cfg["filters"]["property_types"] = ["house"]
+        c1 = Cian(cfg, self.log.append, None, lambda **k: None)
+        c1.wait = lambda *a, **k: None
+        p1 = [self._offer(1000 + i) for i in range(28)]
+        p2 = [self._offer(2000 + i) for i in range(2)]
+        calls = []
+
+        def load_fail_p2(page, repair=None, kind="flat", object_types=None):
+            calls.append((kind, page))
+            if page == 1:
+                return p1, 30
+            raise IOError("temporary error on suburban page 2")
+
+        c1._load = load_fail_p2
+        with self.assertRaises(IOError):
+            list(c1.listings())
+        self.assertEqual(calls, [("suburban", 1), ("suburban", 2)])
+        saved_ck = dict(c1.checkpoint)
+        self.assertEqual(saved_ck["suburban"]["next_page"], 2)
+        self.assertFalse(saved_ck["suburban"]["done"])
+
+        # Восстанавливаем с чекпоинта: страница 1 НЕ запрашивается повторно!
+        c2 = Cian(cfg, self.log.append, None, lambda **k: None)
+        c2.wait = lambda *a, **k: None
+        c2.set_checkpoint(saved_ck)
+        calls2 = []
+
+        def load_ok_p2(page, repair=None, kind="flat", object_types=None):
+            calls2.append((kind, page))
+            return p2, 30
+
+        c2._load = load_ok_p2
+        got = list(c2.listings())
+        self.assertEqual(calls2, [("suburban", 2)])
+        self.assertEqual(len(got), 2)
+        self.assertTrue(c2.checkpoint["suburban"]["done"])
+        self.assertTrue(c2.complete)
+
+    def test_multi_region_checkpoint_skips_completed_region_and_resumes_mid_region(self):
+        cfg = settings.load()
+        cfg["sites"]["cian"]["regions"] = [181462, 184723]
+        cfg["filters"]["property_types"] = ["flat", "house"]
+        c1 = Cian(cfg, self.log.append, None, lambda **k: None)
+        c1.wait = lambda *a, **k: None
+
+        r1_p1 = [self._offer(100 + i) for i in range(5)]
+        r2_p1 = [self._offer(200 + i) for i in range(28)]
+        r2_p2 = [self._offer(300 + i) for i in range(2)]
+        sub_r1 = [self._offer(400 + i) for i in range(3)]
+        sub_r2 = [self._offer(500 + i) for i in range(4)]
+
+        calls1 = []
+
+        def load1(page, repair=None, kind="flat", object_types=None):
+            calls1.append((c1._active_region, kind, page))
+            if kind == "flat" and c1._active_region == 181462:
+                return r1_p1, 5
+            if kind == "flat" and c1._active_region == 184723 and page == 1:
+                return r2_p1, 30
+            raise IOError("break on region 184723 page 2")
+
+        c1._load = load1
+        with self.assertRaises(IOError):
+            list(c1.listings())
+        saved_ck = dict(c1.checkpoint)
+        self.assertIn("181462", saved_ck["multi"]["done_flat_regs"])
+        self.assertEqual(saved_ck["multi"]["cur_flat"]["rid"], "184723")
+        self.assertEqual(saved_ck["multi"]["cur_flat"]["next_page"], 2)
+
+        c2 = Cian(cfg, self.log.append, None, lambda **k: None)
+        c2.wait = lambda *a, **k: None
+        c2.set_checkpoint(saved_ck)
+        calls2 = []
+
+        def load2(page, repair=None, kind="flat", object_types=None):
+            calls2.append((c2._active_region, kind, page))
+            if kind == "flat" and c2._active_region == 184723 and page == 2:
+                return r2_p2, 30
+            if kind == "suburban" and c2._active_region == 181462:
+                return sub_r1, 3
+            if kind == "suburban" and c2._active_region == 184723:
+                return sub_r2, 4
+            raise AssertionError(f"не должны перекачивать завершённые части: {(c2._active_region, kind, page)}")
+
+        c2._load = load2
+        got = list(c2.listings())
+        self.assertEqual(calls2, [
+            (184723, "flat", 2),
+            (181462, "suburban", 1),
+            (184723, "suburban", 1),
+        ])
+        self.assertEqual(len(got), 2 + 3 + 4)
+        self.assertTrue(c2.checkpoint["pass_finished"])
+        self.assertTrue(c2.complete)
+
+    def test_save_repairs_ts_uses_retry_locked_and_logs_warning_on_error(self):
+        import sqlite3
+        from unittest.mock import patch
+
+        cfg = settings.load()
+        c = Cian(cfg, self.log.append, None, lambda **k: None)
+
+        seen_retry = {"calls": 0}
+        orig_retry = db.retry_locked
+
+        def spy_retry(con, fn, *a, **kw):
+            seen_retry["calls"] += 1
+            return orig_retry(con, fn, *a, **kw)
+
+        with patch.object(db, "retry_locked", side_effect=spy_retry):
+            c._save_repairs_ts()
+        self.assertEqual(seen_retry["calls"], 1)
+
+        with patch.object(db, "retry_locked", side_effect=sqlite3.OperationalError("database is locked")), \
+                self.assertLogs("realtywatch", level="WARNING") as cm:
+            c._save_repairs_ts()
+        self.assertTrue(any("cian_repairs_ts" in m for m in cm.output), cm.output)
+
+    def test_block_completion_flags_trigger_immediate_save_checkpoint(self):
+        cfg = settings.load()
+        c = Cian(cfg, self.log.append, None, lambda **k: None)
+        c.wait = lambda *a, **k: None
+        snapshots = []
+        c.on_step = lambda: snapshots.append(dict(c.checkpoint))
+
+        o1 = self._offer(701)
+        c._load = lambda page, repair=None: ([o1], 1) if repair in (None, 1) else ([], 0)
+        list(c.listings())
+
+        self.assertTrue(any(s.get("done_repairs") for s in snapshots), "done_repairs должен сохраняться немедленно")
+        self.assertTrue(any(s.get("main_done") for s in snapshots), "main_done должен сохраняться немедленно")
+        self.assertTrue(snapshots[-1].get("pass_finished"), "pass_finished должен сохраняться немедленно")
+
+
 if __name__ == "__main__":
     unittest.main()
