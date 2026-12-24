@@ -14,7 +14,7 @@ import json
 import math
 import re
 from functools import lru_cache
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import lxml.html
 
@@ -230,7 +230,9 @@ class Avito(Scraper):
     def _page_url(self, page, base_url=None):
         f = self.cfg["filters"]
         parts = urlsplit(base_url or self.site["search_url"])
-        q = []
+        # Сохраняем пользовательские параметры готовой ссылки из браузера (например, f=... для этажа/апартаментов),
+        # обновляя только управляемые программой pmin, pmax, s и p.
+        q = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in ("pmin", "pmax", "s", "p")]
         if f.get("price_min") is not None:
             q.append(("pmin", f["price_min"]))
         if f.get("price_max") is not None:
@@ -628,6 +630,7 @@ class Avito(Scraper):
             "floors": t.get("floors"),
             "address": address,
             "is_share": t["is_share"],
+            "is_apartments": bool(t["is_apartments"]),
             "is_apartments_studio": t["is_apartments"] and t.get("rooms") == 0,
             "renovation": rules.renovation_from_text(desc),
             "description": rules.fix_homoglyphs(desc),
@@ -665,6 +668,7 @@ class Avito(Scraper):
             "floors": t.get("floors"),
             "address": None,
             "is_share": t["is_share"],
+            "is_apartments": bool(t["is_apartments"]),
             "is_apartments_studio": t["is_apartments"] and t.get("rooms") == 0,
             "renovation": None,
             "description": None,

@@ -70,6 +70,8 @@ DEFAULTS = {
         "rooms": [1, 2, 3],
         "area_min": 40,
         "area_max": None,
+        "floor_min": None,
+        "floor_max": None,
         "plot_area_min": None,
         "plot_area_max": None,
         "price_min": 8_000_000,
@@ -77,6 +79,7 @@ DEFAULTS = {
         "exclude_encumbrance": True,
         "exclude_share": True,
         "exclude_auction": True,
+        "exclude_apartments": False,
         # off — не проверять; exclude_none — отсеять явно «без ремонта/отделки»;
         # strict — оставить только объявления с явно указанным ремонтом
         "renovation": "exclude_none",
@@ -203,6 +206,15 @@ def normalize_filters(f):
     out["price_max"] = _opt_num(out.get("price_max"), int)
     out["area_min"] = _opt_num(out.get("area_min"), float)
     out["area_max"] = _opt_num(out.get("area_max"), float)
+    out["floor_min"] = _opt_num(out.get("floor_min"), int)
+    out["floor_max"] = _opt_num(out.get("floor_max"), int)
+    if out["floor_min"] is not None and out["floor_min"] <= 0:
+        out["floor_min"] = None
+    if out["floor_max"] is not None and out["floor_max"] <= 0:
+        out["floor_max"] = None
+    if out["floor_min"] is not None and out["floor_max"] is not None and out["floor_min"] > out["floor_max"]:
+        out["floor_min"], out["floor_max"] = out["floor_max"], out["floor_min"]
+    out["exclude_apartments"] = bool(out.get("exclude_apartments", False))
     out["plot_area_min"] = _opt_num(out.get("plot_area_min"), float)
     out["plot_area_max"] = _opt_num(out.get("plot_area_max"), float)
     rooms = out.get("rooms")

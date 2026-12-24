@@ -125,6 +125,13 @@ class Yandex(Scraper):
             r_list = rooms if rooms is not None else f.get("rooms")
             if r_list:
                 p += [("roomsTotal", r) for r in r_list]
+            fl_min, fl_max = f.get("floor_min"), f.get("floor_max")
+            if fl_min is not None and fl_min > 0:
+                p.append(("floorMin", fl_min))
+            if fl_max is not None and fl_max > 0:
+                p.append(("floorMax", fl_max))
+            if f.get("exclude_apartments"):
+                p.append(("apartments", "NO"))
         bb = bbox if bbox is not None else self._normalized_bbox()
         if bb is not None:
             p += [
@@ -1060,6 +1067,7 @@ class Yandex(Scraper):
             "building_type": b.get("buildingType"),
             "build_year": b.get("builtYear"),
             "is_new_building": int(bool(o.get("newBuilding") or o.get("flatType") == "NEW_FLAT")),
+            "is_apartments": bool(o.get("apartments")),
             "seller_type": SELLER.get(author.get("category")),
             "description": desc,
             "photo": _abs(images[0]) if images else None,

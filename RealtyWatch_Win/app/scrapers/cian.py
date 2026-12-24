@@ -317,6 +317,16 @@ class Cian(Scraper):
             ar_rng["lte"] = f["area_max"]
         if ar_rng:
             q["total_area"] = {"type": "range", "value": ar_rng}
+        fl_rng = {}
+        if f.get("floor_min") is not None and f["floor_min"] > 0:
+            fl_rng["gte"] = f["floor_min"]
+        if f.get("floor_max") is not None and f["floor_max"] > 0:
+            fl_rng["lte"] = f["floor_max"]
+        if fl_rng:
+            q["floor"] = {"type": "range", "value": fl_rng}
+        if f.get("exclude_apartments"):
+            # Живая проверка api.cian.ru: only_flat=true отрезает апартаменты и сохраняет квартиры с isApartments=null
+            q["only_flat"] = {"type": "term", "value": True}
         if repair:
             q["repair"] = {"type": "terms", "value": [repair]}
         # Основная выдача идёт без фильтра по ремонту: иначе пропали бы квартиры, где вид ремонта не указан.
@@ -371,6 +381,12 @@ class Cian(Scraper):
             p.append(("maxtarea", f["area_max"]))
         if f.get("rooms"):
             p += [(f"room{r}", 1) for r in f["rooms"]]
+        if f.get("floor_min") is not None and f["floor_min"] > 0:
+            p.append(("minfloor", f["floor_min"]))
+        if f.get("floor_max") is not None and f["floor_max"] > 0:
+            p.append(("maxfloor", f["floor_max"]))
+        if f.get("exclude_apartments"):
+            p.append(("only_flat", 1))
         p.append(("sort", SORT))
         if repair:
             p.append(("repair[0]", repair))
@@ -1176,6 +1192,7 @@ class Cian(Scraper):
             "build_year": b.get("buildYear"),
             "is_new_building": int(o.get("category") == "newBuildingFlatSale"),
             "is_share": o.get("category") == "flatShareSale",
+            "is_apartments": bool(o.get("isApartments")),
             "seller_type": seller,
             "description": desc,
             "photo": (photos[0].get("fullUrl") or photos[0].get("thumbnailUrl")) if photos else None,

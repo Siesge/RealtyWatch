@@ -385,10 +385,17 @@ class RunManager:
             a_lbl = f"от {ff['area_min']:g} м²" if ff.get("area_min") else "любая площадь"
             if ff.get("area_max"):
                 a_lbl += f" до {ff['area_max']:g} м²"
+            extra_f = []
+            fl_min, fl_max = ff.get("floor_min"), ff.get("floor_max")
+            if fl_min is not None or fl_max is not None:
+                extra_f.append(f"этаж {fl_min if fl_min is not None else 'любой'}–{fl_max if fl_max is not None else 'любой'}")
+            if ff.get("exclude_apartments"):
+                extra_f.append("без апартаментов")
+            extra_txt = f", {', '.join(extra_f)}" if extra_f else ""
             pts_lbl = ", ".join(rules.PROPERTY_TYPE_LABELS.get(x, x) for x in (ff.get("property_types") or ["flat"]))
             rl.line(
                 f"прогон №{run_id}, {SOURCE_LABEL.get(source, source)}, режим {mode_lbl}, пауза {delay_lbl} с, "
-                f"типы: {pts_lbl}, фильтры {p_lo}–{p_hi} млн, {a_lbl}"
+                f"типы: {pts_lbl}, фильтры {p_lo}–{p_hi} млн, {a_lbl}{extra_txt}"
             )
             lg(f"старт, режим {mode_lbl}")
         else:

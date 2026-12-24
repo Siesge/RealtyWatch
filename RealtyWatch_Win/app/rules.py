@@ -1,4 +1,5 @@
 """Нормализация текста и правила отсева (обременение, доля, аукцион, ремонт)."""
+import json
 import re
 
 from . import geo
@@ -37,6 +38,7 @@ def _hits(text, pattern):
 ENCUMBRANCE = r"обремен\w*|под\s+арест\w*|арестован\w*|в\s+залоге|залог\s+у\s+банка|под\s+залог\w*"
 SHARE = r"\bдол(я|ю|и)\b|\d+\s*/\s*\d+\s+дол|долев\w+\s+собственност"
 AUCTION = r"аукцион\w*|\bторг(и|ах|ов)\b|банкрот\w*|конкурсн\w+\s+управляющ"
+APARTMENTS = r"апартамент\w*"
 
 RENOVATION_LABELS = {
     "design": "дизайнерский",
@@ -84,6 +86,14 @@ def evaluate(item, f, region=None):
     if pt == "flat" and item.get("rooms") is not None and f.get("rooms") and item["rooms"] not in f["rooms"]:
         reasons.append(f"комнат: {item['rooms']}")
 
+    floor = item.get("floor")
+    if pt == "flat" and floor is not None:
+        fl_min, fl_max = f.get("floor_min"), f.get("floor_max")
+        if fl_min is not None and fl_min > 0 and floor < fl_min:
+            reasons.append(f"этаж {floor}")
+        elif fl_max is not None and fl_max > 0 and floor > fl_max:
+            reasons.append(f"этаж {floor}")
+
     area = item.get("area")
     area_min, area_max = f.get("area_min"), f.get("area_max")
     if pt != "land" and area is not None:
@@ -118,6 +128,30 @@ def evaluate(item, f, region=None):
 
     text = norm(" ".join(filter(None, [item.get("title"), item.get("description")])))
     flags = item.setdefault("flags", {})
+    raw_val = item.get("raw")
+    if isinstance(raw_val, str):
+        try:
+            raw = json.loads(raw_val)
+            if not isinstance(raw, dict):
+                raw = {}
+        except (TypeError, ValueError):
+            raw = {}
+    elif isinstance(raw_val, dict):
+        raw = raw_val
+    else:
+        raw = {}
+    title_norm = norm(item.get("title") or "")
+    is_apart = bool(
+        item.get("is_apartments")
+        or item.get("is_apartments_studio")
+        or raw.get("apartments")
+        or raw.get("isApartments")
+        or _hits(title_norm, APARTMENTS)
+    )
+    if is_apart:
+        flags["apartments"] = True
+    if f.get("exclude_apartments") and pt == "flat" and is_apart:
+        reasons.append("апартаменты")
     enc, share, auc = _hits(text, ENCUMBRANCE), _hits(text, SHARE), _hits(text, AUCTION)
     if enc:
         flags["encumbrance"] = enc[:2]

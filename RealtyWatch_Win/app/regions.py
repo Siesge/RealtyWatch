@@ -7,7 +7,7 @@ import urllib.request
 
 from . import geo, geo_catalog, settings
 
-USER_AGENT = "RealtyWatch/1.9.9 (desktop region setup)"
+USER_AGENT = "RealtyWatch/1.9.10 (desktop region setup)"
 _REVERSE_CACHE = {}
 _REVERSE_CACHE_MAX = 256
 

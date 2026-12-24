@@ -2331,6 +2331,7 @@ async function renderSettings() {
       ${field("Типы недвижимости", `<div class="prop-checks" id="sPropTypes">${PROP_ORDER.map(k => `<label class="prop-pill"><input type="checkbox" name="sPropType" value="${k}" ${(f.property_types || ["flat"]).includes(k) ? "checked" : ""}><span>${PROP_TYPES[k].label}</span></label>`).join("")}</div>`, "Выберите один или несколько типов. Сайты будут искаться по всем отмеченным категориям.")}
       ${field("Комнаты (для квартир)", `<input type="text" id="sRooms" value="${(f.rooms || []).join(", ")}" placeholder="без ограничений">`, "Через запятую. Студия — 0. Пусто — любые комнаты.")}
       ${field("Площадь от / до, м²", `<span class="pair"><input type="number" id="sArea" value="${f.area_min ?? ""}" placeholder="без ограничений"><i>—</i><input type="number" id="sAreaMax" value="${f.area_max ?? ""}" placeholder="без ограничений"></span>`, "Общая площадь квартиры или дома. Пусто — без ограничений. Для участков не применяется.")}
+      ${field("Этаж от / до (для квартир)", `<span class="pair"><input type="number" min="1" id="sFloorMin" value="${f.floor_min ?? ""}" placeholder="любой"><i>—</i><input type="number" min="1" id="sFloorMax" value="${f.floor_max ?? ""}" placeholder="любой"></span>`, "Этаж объекта (для квартир). Пусто — любой этаж. Например, 1 — 2 оставит только первый и второй этажи.")}
       ${field("Участок от / до, соток", `<span class="pair"><input type="number" step="0.5" id="sPlotMin" value="${f.plot_area_min ?? ""}" placeholder="без ограничений"><i>—</i><input type="number" step="0.5" id="sPlotMax" value="${f.plot_area_max ?? ""}" placeholder="без ограничений"></span>`, "Площадь земельного участка в сотках (для домов, таунхаусов, дач и участков). Пусто — без ограничений.")}
       ${field("Цена от, ₽", `<input type="number" id="sPmin" value="${f.price_min ?? ""}" placeholder="без ограничений">`, "Нижняя граница цены. Пусто — без ограничений.")}
       ${field("Цена до, ₽", `<input type="number" id="sPmax" value="${f.price_max ?? ""}" placeholder="без ограничений">`, "Верхняя граница цены. Пусто — без ограничений.")}
@@ -2342,6 +2343,7 @@ async function renderSettings() {
       ${field("Исключать обременение", sw("sEnc", f.exclude_encumbrance), "Ищет в тексте «обременение», «арест», «в залоге», «залог у банка». Отрицания («без обременений», «аресты сняты») не считаются. Выключено — объявление остаётся с меткой «обременение?».")}
       ${field("Исключать доли", sw("sShare", f.exclude_share), "Категория «доля» на ЦИАН, заголовок «Доля…» на Авито, в тексте «доля», «1/2 доли», «долевая собственность».")}
       ${field("Исключать аукционы и торги", sw("sAuc", f.exclude_auction), "В тексте «аукцион», «торги», «банкротство», «конкурсный управляющий». «Торг уместен» не считается.")}
+      ${field("Исключать апартаменты", sw("sAparts", !!f.exclude_apartments), "Отсеивает апартаменты (в них нельзя оформить постоянную прописку) — по признаку площадки и заголовку объявления.")}
     </div>
     <div class="s-card s-geo"><h3>Территория и зоны A/B/C</h3>
       <p class="hint">Выберите любой город из пресетов или через OpenStreetMap. Все три границы (A, B, C) можно редактировать вручную на карте — в режиме круга или полигона.</p>
@@ -2928,9 +2930,11 @@ async function saveSettings() {
   f.property_types = pts.length ? pts : ["flat"];
   f.rooms = ($("#sRooms").value || "").split(/[,\s]+/).map(x => parseInt(x, 10)).filter(x => !isNaN(x));
   f.area_min = optNumVal("#sArea"); f.area_max = optNumVal("#sAreaMax");
+  f.floor_min = optNumVal("#sFloorMin"); f.floor_max = optNumVal("#sFloorMax");
   f.plot_area_min = optNumVal("#sPlotMin"); f.plot_area_max = optNumVal("#sPlotMax");
   f.price_min = optNumVal("#sPmin"); f.price_max = optNumVal("#sPmax");
   f.exclude_encumbrance = $("#sEnc").checked; f.exclude_share = $("#sShare").checked; f.exclude_auction = $("#sAuc").checked;
+  f.exclude_apartments = !!$("#sAparts")?.checked;
   f.renovation = $("#sReno").value;
   z.center = [+$("#zLat").value, +$("#zLon").value]; z.radius_m = +$("#zR").value;
   if (SETTINGS.region) {
@@ -3618,6 +3622,8 @@ function _wizFiltersHtml(prefix, f) {
         <label><span>Цена до, ₽</span><input type="number" id="${prefix}Pmax" value="${f?.price_max ?? ""}" placeholder="без ограничений"></label>
         <label><span>Площадь от, м²</span><input type="number" id="${prefix}Amin" value="${f?.area_min ?? ""}" placeholder="без ограничений"></label>
         <label><span>Площадь до, м²</span><input type="number" id="${prefix}Amax" value="${f?.area_max ?? ""}" placeholder="без ограничений"></label>
+        <label><span>Этаж от (для квартир)</span><input type="number" min="1" id="${prefix}FloorMin" value="${f?.floor_min ?? ""}" placeholder="любой"></label>
+        <label><span>Этаж до (для квартир)</span><input type="number" min="1" id="${prefix}FloorMax" value="${f?.floor_max ?? ""}" placeholder="любой"></label>
         <label><span>Участок от, соток</span><input type="number" step="0.5" id="${prefix}PlotMin" value="${f?.plot_area_min ?? ""}" placeholder="без ограничений"></label>
         <label><span>Участок до, соток</span><input type="number" step="0.5" id="${prefix}PlotMax" value="${f?.plot_area_max ?? ""}" placeholder="без ограничений"></label>
         <label><span>Комнаты (для квартир)</span><input type="text" id="${prefix}Rooms" value="${esc(rooms)}" placeholder="без ограничений"></label>
@@ -3631,6 +3637,7 @@ function _wizFiltersHtml(prefix, f) {
         <label class="prop-pill"><input type="checkbox" id="${prefix}Enc" ${f?.exclude_encumbrance !== false ? "checked" : ""}><span>Исключать обременение</span></label>
         <label class="prop-pill"><input type="checkbox" id="${prefix}Share" ${f?.exclude_share !== false ? "checked" : ""}><span>Исключать доли</span></label>
         <label class="prop-pill"><input type="checkbox" id="${prefix}Auc" ${f?.exclude_auction !== false ? "checked" : ""}><span>Исключать торги</span></label>
+        <label class="prop-pill"><input type="checkbox" id="${prefix}Aparts" ${f?.exclude_apartments ? "checked" : ""}><span>Исключать апартаменты</span></label>
       </div>
     </div>`;
 }
@@ -3642,6 +3649,8 @@ function _readWizFilters(prefix) {
     rooms: ($(`#${prefix}Rooms`)?.value || "").split(/[,\s]+/).map(x => parseInt(x, 10)).filter(x => !isNaN(x)),
     area_min: optNumVal(`#${prefix}Amin`),
     area_max: optNumVal(`#${prefix}Amax`),
+    floor_min: optNumVal(`#${prefix}FloorMin`),
+    floor_max: optNumVal(`#${prefix}FloorMax`),
     plot_area_min: optNumVal(`#${prefix}PlotMin`),
     plot_area_max: optNumVal(`#${prefix}PlotMax`),
     price_min: optNumVal(`#${prefix}Pmin`),
@@ -3650,6 +3659,7 @@ function _readWizFilters(prefix) {
     exclude_encumbrance: !!$(`#${prefix}Enc`)?.checked,
     exclude_share: !!$(`#${prefix}Share`)?.checked,
     exclude_auction: !!$(`#${prefix}Auc`)?.checked,
+    exclude_apartments: !!$(`#${prefix}Aparts`)?.checked,
   };
 }
 
@@ -3850,7 +3860,7 @@ async function openNewSessionModal() {
     avito: { search_url: "https://www.avito.ru/simferopol/kvartiry/prodam", strict_prefix: true },
     yandex: { region_path: "simferopol", city_rgid: "" },
   };
-  let defFilters = { property_types: ["flat"], rooms: [1, 2, 3], area_min: 40, area_max: null, plot_area_min: null, plot_area_max: null, price_min: null, price_max: null, renovation: "exclude_none", exclude_encumbrance: true, exclude_share: true, exclude_auction: true };
+  let defFilters = { property_types: ["flat"], rooms: [1, 2, 3], area_min: 40, area_max: null, floor_min: null, floor_max: null, plot_area_min: null, plot_area_max: null, price_min: null, price_max: null, renovation: "exclude_none", exclude_encumbrance: true, exclude_share: true, exclude_auction: true, exclude_apartments: false };
   let activeTab = "geo", activeZone = "A", initName = "", initCat = "";
   let initTouched = [];
   let sitesSyncedSig = "", sitesManuallyEdited = false, sitesVisitedOnce = false, sitesAutoBusy = false, sitesSummaryTxt = "", sitesWarnings = [];
