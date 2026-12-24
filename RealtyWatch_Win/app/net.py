@@ -385,7 +385,7 @@ class Browser:
         if self.trace:
             self.trace(*a, **k)
 
-    def scroll_through(self, max_bursts=80):
+    def scroll_through(self, max_bursts=20):
         """Просматривает страницу до конца, как человек: серии прокрутки с паузами, иногда назад."""
         try:
             self.mouse.read_down(lambda: self.page.evaluate(
@@ -484,7 +484,7 @@ class Browser:
         self._nav(url)
         return self._after_load(url, settle, t0)
 
-    def click_through(self, selector, url, arrived, settle=(2.5, 5.0), timeout=40):
+    def click_through(self, selector, url, arrived, settle=(2.5, 5.0), timeout=25):
         """Переход, как у человека: курсор к ссылке selector и клик. arrived — условие на JS «открылась нужная
         страница» (или страница капчи). Нет ссылки или переход не случился — обычная загрузка url."""
         self._before_request()

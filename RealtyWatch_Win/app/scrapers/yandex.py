@@ -60,8 +60,8 @@ class Yandex(Scraper):
     label = "Яндекс"
     MAX_SPLIT_DEPTH = 12
     MAX_SUB_DEPTH = 4         # предел вложенного деления по площади / bbox внутри одной ценовой полосы
-    MIN_PRICE_SPAN = 50_000   # Яндекс нечётко расширяет узкие priceMin/priceMax — мельче 50 тыс. ₽ дробить бессмысленно
-    MIN_PRICE_REL = 0.01      # минимум 1% от верхней границы окна
+    MIN_PRICE_SPAN = 300_000  # Яндекс нечётко расширяет узкие priceMin/priceMax (±10%) — мельче 300 тыс. ₽ дробить бессмысленно
+    MIN_PRICE_REL = 0.08      # минимум 8% от верхней границы окна
     MIN_AREA_SPAN = 10        # минимум 10 м² для деления по areaMin/areaMax
     MIN_BBOX_SPAN_M = 10_000  # минимум 10 км по длинной стороне для деления по bbox
     PLATEAU_RATIO = 0.98      # если totalItems после деления не падает ниже 98% родительского — это плато
@@ -241,13 +241,31 @@ class Yandex(Scraper):
             edges = [edges[0], edges[1], edges[2], edges[-1]]
         return [(edges[i], edges[i + 1]) for i in range(len(edges) - 1) if edges[i + 1] > edges[i]]
 
+    def _cat_complete(self, st):
+        if not isinstance(st, dict) or st.get("truncated"):
+            return False
+        decl = st.get("declared")
+        if decl is None:
+            return True
+        found = int(st.get("found") or 0)
+        return not (self.MIN_COVERAGE and decl and found < self.MIN_COVERAGE * decl)
+
     def listings(self):
         cats = self._selected_categories()
         if len(cats) == 1 and cats[0] == "flat":
             yield from self._listings_category("flat", use_checkpoint=True)
             return
         if self.checkpoint.get("pass_finished"):
+            prev_stats = dict(self.checkpoint.get("cat_stats") or {})
+            prev_all_ids = list(self.checkpoint.get("all_ids") or ())
+            keep_cats = [c for c in cats if c in prev_stats and self._cat_complete(prev_stats[c])]
             self.checkpoint.clear()
+            if keep_cats and len(keep_cats) < len(cats):
+                self.checkpoint["done_categories"] = keep_cats
+                self.checkpoint["cat_stats"] = {c: dict(prev_stats[c]) for c in keep_cats}
+                self.checkpoint["all_ids"] = prev_all_ids
+                self.checkpoint["active_category"] = None
+                self.checkpoint["cat_ck"] = {}
         done_cats = list(self.checkpoint.get("done_categories") or [])
         active_cat = self.checkpoint.get("active_category")
         cat_ck = dict(self.checkpoint.get("cat_ck") or {})
@@ -525,7 +543,7 @@ class Yandex(Scraper):
                     def _split_by_rooms(reason_txt):
                         room_entries = [[lo, hi, depth, r, amin, amax, bb, sub_depth] for r in cfg_rooms]
                         cmap = {
-                            _rkey(lo, hi, r, amin, amax, bb): {"parent_total": r_total, "plateau_streak": 0, "fuzzy": True}
+                            _rkey(lo, hi, r, amin, amax, bb): {"parent_total": r_total, "plateau_streak": 0, "fuzzy": is_fuzzy}
                             for r in cfg_rooms
                         }
                         r_names = ", ".join(_room_lbl(r) for r in cfg_rooms)
@@ -631,7 +649,25 @@ class Yandex(Scraper):
                     if span_narrow or plateau_hit:
                         is_fuzzy = True
 
-                    if lo < hi and depth < self.MAX_SPLIT_DEPTH and not span_narrow and not plateau_hit:
+                    # Для квартир при нескольких выбранных комнатностях делим по roomsTotal ПЕРВЫМ делом —
+                    # до глубокой бисекции цены, чтобы отделить плотные 1-к от 2-к/3-к точным фильтром.
+                    if can_room_split:
+                        for o in offers:
+                            oid = str(o.get("offerId"))
+                            if oid in ids:
+                                continue
+                            ids.add(oid)
+                            if o.get("offerType") == "SELL" and (category != "flat" or o.get("offerCategory") in (None, "APARTMENT")):
+                                yield self._normalize(o, default_pt=category)
+                        room_why = (
+                            f"ширина окна < {min_span:,} ₽" if span_narrow
+                            else ("плато totalItems (2 деления подряд без снижения)" if plateau_hit
+                                  else ("окно уже размыто" if is_fuzzy else f"потолок {PAGE_CAP} стр. / {ITEM_CAP} шт."))
+                        )
+                        _split_by_rooms(room_why)
+                        continue
+
+                    if not is_fuzzy and lo < hi and depth < self.MAX_SPLIT_DEPTH and not span_narrow and not plateau_hit:
                         for o in offers:
                             oid = str(o.get("offerId"))
                             if oid in ids:
@@ -658,18 +694,9 @@ class Yandex(Scraper):
                         continue
                     stop_why = (
                         f"ширина окна < {min_span:,} ₽" if span_narrow
-                        else ("плато totalItems (2 деления подряд без снижения)" if plateau_hit else "максимальная глубина дробления")
+                        else ("плато totalItems (2 деления подряд без снижения)" if plateau_hit
+                              else ("окно уже размыто" if is_fuzzy else "максимальная глубина дробления"))
                     )
-                    if can_room_split:
-                        for o in offers:
-                            oid = str(o.get("offerId"))
-                            if oid in ids:
-                                continue
-                            ids.add(oid)
-                            if o.get("offerType") == "SELL" and (category != "flat" or o.get("offerCategory") in (None, "APARTMENT")):
-                                yield self._normalize(o, default_pt=category)
-                        _split_by_rooms(stop_why)
-                        continue
                     sub_plan = _plan_sub_split(stop_why)
                     if sub_plan is not None:
                         for o in offers:

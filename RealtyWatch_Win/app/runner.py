@@ -3,6 +3,7 @@ import json
 import logging
 import statistics
 import threading
+import time
 import traceback
 from collections import deque
 from datetime import datetime
@@ -19,8 +20,17 @@ from .scrapers import SCRAPERS
 MASS_SHARE, MASS_MIN, MASS_MARGIN, MASS_CAP = 0.25, 20, 0.20, 0.95
 LONG_GAP_DAYS, LONG_GAP_MAX_DROP = 7.0, 0.65
 LONG_GAP_MIN_RUNS, LONG_GAP_HISTORY_WINDOW, LONG_GAP_MIN_COLLECTED_RATIO = 3, 5, 0.70
+RESUMABLE_STATUSES = ("error", "blocked", "partial", "stopped", "interrupted")
+RESUME_SAVE_INTERVAL_S = 15.0
 SOURCE_LABEL = {"cian": "ЦИАН", "avito": "Авито", "yandex": "Яндекс"}
-STATE_LABEL = {"done": "готово", "partial": "неполный", "error": "ошибка", "blocked": "блокировка", "stopped": "остановлено"}
+STATE_LABEL = {
+    "done": "готово",
+    "partial": "неполный",
+    "error": "ошибка",
+    "blocked": "блокировка",
+    "stopped": "остановлено",
+    "interrupted": "прерван",
+}
 
 # Автоматическое продолжение при ошибке провайдера: до 5 попыток подряд с сохранённой страницы/шага.
 # Как только провайдер продвинулся дальше хотя бы на один шаг, счётчик снова сбрасывается до 5.
@@ -96,7 +106,7 @@ class RunManager:
                 s = r["source"]
                 if s not in self.status and not self.running(s):
                     st = r["status"] or ""
-                    can_cont = bool(r["resume_state"]) and st in ("error", "blocked", "partial", "stopped")
+                    can_cont = bool(r["resume_state"]) and st in RESUMABLE_STATUSES
                     self.status[s] = {
                         "state": st,
                         "run_id": r["id"],
@@ -120,8 +130,13 @@ class RunManager:
         try:
             con = db.connect()
             try:
-                con.execute("UPDATE runs SET resume_state=NULL WHERE status != 'running' AND resume_state IS NOT NULL")
-                con.commit()
+                db.retry_locked(
+                    con,
+                    lambda: (
+                        con.execute("UPDATE runs SET resume_state=NULL WHERE status != 'running' AND resume_state IS NOT NULL"),
+                        con.commit(),
+                    ),
+                )
             finally:
                 con.close()
         except Exception:
@@ -162,7 +177,7 @@ class RunManager:
         return started
 
     def continue_run(self, source=None, run_id=None):
-        """Продолжает незавершённый прогон (error / blocked / partial / stopped) с сохранённой точки
+        """Продолжает незавершённый прогон (error / blocked / partial / stopped / interrupted) с сохранённой точки
         и приписывает все собранные данные к его исходному запуску и тому же run_id."""
         self._ensure_hydrated()
         con = db.connect()
@@ -190,8 +205,13 @@ class RunManager:
                 {r[0] for r in con.execute("SELECT id FROM runs WHERE launch_key=?", (lkey,))}
                 if lkey else {rid}
             )
-            con.execute("UPDATE runs SET status='running' WHERE id=?", (rid,))
-            con.commit()
+            db.retry_locked(
+                con,
+                lambda: (
+                    con.execute("UPDATE runs SET status='running' WHERE id=?", (rid,)),
+                    con.commit(),
+                ),
+            )
         finally:
             con.close()
 
@@ -280,13 +300,17 @@ class RunManager:
         con = db.connect()
         if resume_id is None:
             started = db.now()
-            run_id = con.execute(
-                "INSERT INTO runs(source, mode, started, status, launch_key) VALUES(?,?,?,?,?)",
-                (source, cfg["sites"][source].get("mode"), started, "running", lkey),
-            ).lastrowid
-            # Пока у сайта не было ни одного полного прогона, «новые» — это первичная загрузка, а не новинки рынка
-            baseline = int(not con.execute("SELECT 1 FROM runs WHERE source=? AND status='done' AND id<?", (source, run_id)).fetchone())
-            con.commit()
+            def _insert_run():
+                rid = con.execute(
+                    "INSERT INTO runs(source, mode, started, status, launch_key) VALUES(?,?,?,?,?)",
+                    (source, cfg["sites"][source].get("mode"), started, "running", lkey),
+                ).lastrowid
+                # Пока у сайта не было ни одного полного прогона, «новые» — это первичная загрузка, а не новинки рынка
+                bl = int(not con.execute("SELECT 1 FROM runs WHERE source=? AND status='done' AND id<?", (source, rid)).fetchone())
+                con.commit()
+                return rid, bl
+
+            run_id, baseline = db.retry_locked(con, _insert_run)
             with self.lock:
                 if lkey and lkey in self.launches:
                     self.launches[lkey]["all_run_ids"].add(run_id)
@@ -399,6 +423,40 @@ class RunManager:
             }
             return json.dumps(payload, ensure_ascii=False)
 
+        last_resume_save = 0.0
+        last_resume_cat = None
+        last_resume_done_cats = None
+        has_saved_resume = False
+
+        def persist_resume():
+            nonlocal last_resume_save, last_resume_cat, last_resume_done_cats, has_saved_resume
+            now_m = time.monotonic()
+            cur_cat = scraper_ckpt.get("active_category")
+            cur_done = tuple(scraper_ckpt.get("done_categories") or ())
+            cat_changed = has_saved_resume and (cur_cat != last_resume_cat or cur_done != last_resume_done_cats)
+            if has_saved_resume and not cat_changed and (now_m - last_resume_save) < RESUME_SAVE_INTERVAL_S:
+                return
+            payload_json = build_resume_json()
+            cur_page = (self.status.get(source) or {}).get("page") or 0
+            total_reqs_now = base_requests + rl.requests
+            db.retry_locked(
+                con,
+                lambda: (
+                    con.execute(
+                        "UPDATE runs SET resume_state=?, pages=?, found=?, new=?, changed=?, declared=?, collected=?, requests=? WHERE id=?",
+                        (
+                            payload_json, cur_page, counts["found"], counts["new"], counts["changed"],
+                            last_declared, len(seen), total_reqs_now, run_id,
+                        ),
+                    ),
+                    con.commit(),
+                ),
+            )
+            last_resume_save = now_m
+            last_resume_cat = cur_cat
+            last_resume_done_cats = cur_done
+            has_saved_resume = True
+
         try:
             while True:
                 if scraper is None:
@@ -407,13 +465,23 @@ class RunManager:
                 scraper.set_checkpoint(scraper_ckpt)
 
                 def on_step():
-                    nonlocal retries_left, retry_num, scraper_ckpt
+                    nonlocal retries_left, retry_num, scraper_ckpt, last_declared
                     scraper_ckpt = dict(scraper.checkpoint)
+                    if scraper.declared is not None:
+                        last_declared = scraper.declared
                     if retries_left < self.max_auto_retries or retry_num > 0:
                         retries_left = self.max_auto_retries
                         retry_num = 0
                         pr(retry=0)
                     rl.suppress_snapshots = False
+                    try:
+                        persist_resume()
+                    except Exception as db_exc:
+                        log.warning("Не удалось периодически сохранить resume_state прогона №%s (%s): %s", run_id, source, db_exc)
+                        try:
+                            con.rollback()
+                        except Exception:
+                            pass
 
                 scraper.on_step = on_step
                 try:
@@ -501,7 +569,7 @@ class RunManager:
                 scraper.close()
             with self.lock:
                 superseded = bool(lkey and (self.launches.get(lkey) or {}).get("superseded"))
-            can_continue = state in ("error", "blocked", "partial", "stopped") and not superseded
+            can_continue = state in RESUMABLE_STATUSES and not superseded
             resume_json = build_resume_json() if can_continue else None
             total_reqs = base_requests + rl.requests
             fin_ts = db.now()
@@ -575,12 +643,15 @@ class RunManager:
         if done_runs is not None or launch is None:
             try:
                 c2 = db.connect()
-                if cur_lkey:
-                    db_lids = [r[0] for r in c2.execute("SELECT id FROM runs WHERE launch_key=?", (cur_lkey,))]
-                    all_lids = sorted(launch_run_ids | set(db_lids))
-                    if all_lids:
-                        c2.execute(f"DELETE FROM snapshots WHERE run_id IN ({','.join('?' * len(all_lids))})", all_lids)
-                history.snapshot(c2, run_id)
+                def _save_snapshot():
+                    if cur_lkey:
+                        db_lids = [r[0] for r in c2.execute("SELECT id FROM runs WHERE launch_key=?", (cur_lkey,))]
+                        all_lids = sorted(launch_run_ids | set(db_lids))
+                        if all_lids:
+                            c2.execute(f"DELETE FROM snapshots WHERE run_id IN ({','.join('?' * len(all_lids))})", all_lids)
+                    history.snapshot(c2, run_id)
+
+                db.retry_locked(c2, _save_snapshot)
                 c2.close()
             except Exception:
                 log.error(traceback.format_exc())
@@ -678,21 +749,26 @@ class RunManager:
                 except (Blocked, IpBanned) as e:
                     aborted = f"{type(e).__name__}: {e}"
                     lg(f"⚠ проверка страниц прервана — сайт ограничил доступ ({e}); остальные проверю в следующий раз")
-            if state == "active":
-                con.execute("UPDATE listings SET missed=0 WHERE source=? AND source_id=?", (row["source"], row["source_id"]))
-                if price:
-                    db.set_price(con, row["source"], row["source_id"], price, "цена со страницы объявления (в поиске его не было)", run_id)
-            elif state == "removed":
-                db.remove(con, row["source"], row["source_id"], reason, run_id)
+            if state == "removed":
                 removed += 1
-            else:
+            elif state != "active":
                 unknown += 1
-                con.execute("UPDATE listings SET missed=? WHERE source=? AND source_id=?",
-                            ((row.get("missed") or 0) + 1, row["source"], row["source_id"]))
-            if aborted is None and n < limit:
+
+            def _save_verify_row():
+                if state == "active":
+                    con.execute("UPDATE listings SET missed=0 WHERE source=? AND source_id=?", (row["source"], row["source_id"]))
+                    if price:
+                        db.set_price(con, row["source"], row["source_id"], price, "цена со страницы объявления (в поиске его не было)", run_id)
+                elif state == "removed":
+                    db.remove(con, row["source"], row["source_id"], reason, run_id)
+                else:
+                    con.execute("UPDATE listings SET missed=? WHERE source=? AND source_id=?",
+                                ((row.get("missed") or 0) + 1, row["source"], row["source_id"]))
                 con.commit()  # не держим транзакцию открытой на время сетевой паузы перед следующей проверкой
+
+            db.retry_locked(con, _save_verify_row)
+            if aborted is None and n < limit:
                 pause((1.0, 2.5) if scraper.name != "avito" else scraper.delay, stop)
-        con.commit()
         if unknown:
             lg(f"статус не подтверждён у {unknown}: проверю в следующем прогоне. Те, кого нет в поиске "
                f"{offsale.GONE_AFTER} прогона подряд, считаются потерянными на этом сайте — ссылка на него убирается, "

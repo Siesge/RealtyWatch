@@ -162,16 +162,16 @@ class Mouse:
         self.move_to(max(40.0, min(w - 40.0, self.x + random.uniform(-220, 220))),
                      max(90.0, min(h - 60.0, self.y + random.uniform(-140, 140))), 80)
 
-    def read_down(self, at_bottom, max_bursts=80):
+    def read_down(self, at_bottom, max_bursts=20):
         """Просматривает страницу сверху вниз сериями прокрутки с паузами. at_bottom() — дошли ли до конца."""
         for i in range(max_bursts):
             if i and random.random() < 0.07:  # вернулся взглянуть ещё раз
                 self.wheel(-random.randint(1, 2))
                 self.wait(random.uniform(0.4, 1.0))
-            self.wheel(random.choice((1, 2, 2, 3, 3, 4, 5)))
-            if random.random() < 0.3:
+            self.wheel(random.choice((3, 4, 5, 6, 7)))
+            if random.random() < 0.15:
                 self.wander()
-            self.wait(random.uniform(0.35, 1.3) + (random.uniform(1.5, 3.5) if random.random() < 0.08 else 0))
+            self.wait(random.uniform(0.15, 0.45) + (random.uniform(0.6, 1.2) if random.random() < 0.05 else 0))
             if at_bottom():
                 return
 

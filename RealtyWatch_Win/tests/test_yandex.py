@@ -166,6 +166,7 @@ class YandexPaginationSplitTests(Case):
 
     def test_recursive_price_split_collects_all_671_verifies_missing_and_keeps_monotonic_progress(self):
         cfg = settings.load()
+        cfg["filters"]["rooms"] = [1]  # фиксируем 1 комнатность, чтобы проверять чистую бисекцию цены
         cfg["filters"]["price_min"] = 8_000_000
         cfg["filters"]["price_max"] = 14_000_000
         settings.save(cfg)
@@ -788,6 +789,251 @@ class YandexPaginationSplitTests(Case):
         expected_room_ids = {str(o["offerId"]) for items in room_data.values() for o in items}
         self.assertTrue(expected_room_ids.issubset(got_ids))
         self.assertEqual(len([x for x in got_ids if x == "880000"]), 1, "пересечение должно дедуплицироваться")
+
+    def test_price_split_thresholds_raised_for_v197(self):
+        """Пороги бисекции цены подняты до 300 000 ₽ и 8% от верхней границы окна."""
+        self.assertEqual(Yandex.MIN_PRICE_SPAN, 300_000)
+        self.assertEqual(Yandex.MIN_PRICE_REL, 0.08)
+
+        cfg = settings.load()
+        cfg["filters"]["rooms"] = [1]
+        cfg["filters"]["price_min"] = 5_000_000
+        cfg["filters"]["price_max"] = 5_600_000  # ширина 600 000 -> два окна по ~300 000 (< 8% от 5.3M = 424 000)
+        cfg["filters"]["area_min"] = None
+        cfg["filters"]["area_max"] = None
+        cfg["sites"]["yandex"]["bbox"] = None
+        settings.save(cfg)
+
+        calls = []
+
+        class YThresh(Yandex):
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def _load(self, index, price_min=None, price_max=None):
+                lo = self.cfg["filters"]["price_min"] if price_min is None else price_min
+                hi = self.cfg["filters"]["price_max"] if price_max is None else price_max
+                calls.append((lo, hi, index))
+                offers = []
+                for i in range(20):
+                    row = listings("yandex", 1, seed=400 + i)[0]
+                    row["source_id"] = f"t{lo}_{index}_{i}"
+                    row["price"] = (lo + hi) // 2
+                    offers.append(yandex_offer(row))
+                return offers, {"totalItems": 800, "totalPages": 25}
+
+        run("yandex", YThresh)
+        self.assertTrue(all((hi - lo) >= 299_999 for lo, hi, _ in calls), f"бисекция ушла ниже нового порога: {calls}")
+        self.assertEqual(calls[0], (5_000_000, 5_600_000, 0))
+        self.assertIn((5_000_000, 5_300_000, 0), calls)
+        self.assertIn((5_300_001, 5_600_000, 0), calls)
+        # Повторного дробления [5_000_000, 5_300_000] на [5_000_000, 5_150_000] быть не должно
+        self.assertFalse(any((hi - lo) < 250_000 for lo, hi, _ in calls), calls)
+
+    def test_rooms_total_splits_first_before_price_bisection_and_keeps_non_fuzzy_children(self):
+        """Для flat при нескольких выбранных комнатностях (1, 2, 3) и r_total > 500
+        сначала идёт точный фильтр roomsTotal, а уже внутри него при необходимости — бисекция цены."""
+        cfg = settings.load()
+        cfg["filters"]["rooms"] = [1, 2, 3]
+        cfg["filters"]["price_min"] = 4_000_000
+        cfg["filters"]["price_max"] = 10_000_000
+        settings.save(cfg)
+
+        def make_o(oid, price, rooms):
+            row = listings("yandex", 1, seed=300 + int(oid) % 50)[0]
+            row["source_id"] = str(oid)
+            row["price"] = price
+            row["rooms"] = rooms
+            o = yandex_offer(row)
+            o["roomsTotal"] = rooms
+            return o
+
+        req_log = []
+
+        class YRoomsFirst(Yandex):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+
+                def fake_get(url, **gkw):
+                    qs = parse_qs(urlsplit(url).query)
+                    lo = int(qs["priceMin"][0])
+                    hi = int(qs["priceMax"][0])
+                    rt = tuple(qs.get("roomsTotal", []))
+                    p = int(qs.get("page", ["1"])[0]) - 1
+                    req_log.append((lo, hi, rt, p))
+                    if len(rt) > 1:
+                        items = [make_o(f"10{i:02d}", 5_000_000 + i * 100_000, (i % 3) + 1) for i in range(20)]
+                        st = _make_state(items, 1200, 25)
+                    elif rt == ("1",):
+                        if (lo, hi) == (4_000_000, 10_000_000):
+                            items = [make_o(f"11{i:02d}", 4_500_000 + i * 100_000, 1) for i in range(20)]
+                            st = _make_state(items, 620, 25)
+                        elif hi == 7_000_000:
+                            items = [make_o(f"12{i:02d}", 5_000_000 + i * 50_000, 1) for i in range(3)]
+                            st = _make_state(items, 3, 1)
+                        else:
+                            items = [make_o(f"13{i:02d}", 8_000_000 + i * 50_000, 1) for i in range(2)]
+                            st = _make_state(items, 2, 1)
+                    elif rt == ("2",):
+                        items = [make_o(f"21{i:02d}", 6_000_000 + i * 50_000, 2) for i in range(2)]
+                        st = _make_state(items, 2, 1)
+                    else:
+                        items = [make_o(f"31{i:02d}", 7_000_000 + i * 50_000, 3) for i in range(2)]
+                        st = _make_state(items, 2, 1)
+                    return SimpleNamespace(text=f"<script>window.INITIAL_STATE={json.dumps(st)};</script>", status_code=200, url=url)
+
+                self.http.get = fake_get
+
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+        run("yandex", YRoomsFirst)
+        # Первое деление — строго по roomsTotal на полном ценовом диапазоне, БЕЗ предварительной бисекции цены
+        self.assertEqual(req_log[0], (4_000_000, 10_000_000, ("1", "2", "3"), 0))
+        self.assertEqual(req_log[1], (4_000_000, 10_000_000, ("1",), 0))
+        # Внутри 1-к (не размытого) бисекция цены по-прежнему работает!
+        self.assertIn((4_000_000, 7_000_000, ("1",), 0), req_log)
+        self.assertIn((7_000_001, 10_000_000, ("1",), 0), req_log)
+        self.assertIn((4_000_000, 10_000_000, ("2",), 0), req_log)
+        self.assertIn((4_000_000, 10_000_000, ("3",), 0), req_log)
+
+    def test_fuzzy_window_skips_price_bisection_and_goes_orthogonal(self):
+        """Если окно уже помечено fuzzy=True, оно НЕ бисектится по цене, а сразу идёт в area/bbox."""
+        cfg = settings.load()
+        cfg["filters"]["rooms"] = [1]
+        cfg["filters"]["price_min"] = 4_000_000
+        cfg["filters"]["price_max"] = 12_000_000  # широкий диапазон: по цене ещё можно было бы делить
+        cfg["filters"]["area_min"] = 30
+        cfg["filters"]["area_max"] = 70
+        settings.save(cfg)
+
+        calls = []
+
+        class YAlreadyFuzzy(Yandex):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+
+                def fake_get(url, **gkw):
+                    qs = parse_qs(urlsplit(url).query)
+                    lo = int(qs["priceMin"][0])
+                    hi = int(qs["priceMax"][0])
+                    amin = int(float(qs["areaMin"][0]))
+                    amax = int(float(qs["areaMax"][0]))
+                    calls.append((lo, hi, amin, amax))
+                    row = listings("yandex", 1, seed=555 + amin)[0]
+                    row["source_id"] = f"f_{lo}_{hi}_{amin}_{amax}"
+                    row["price"] = 6_000_000
+                    row["area"] = (amin + amax) / 2
+                    o = yandex_offer(row)
+                    if (amin, amax) == (30, 70):
+                        st = _make_state([o] * 20, 900, 25)
+                    else:
+                        st = _make_state([o], 1, 1)
+                    return SimpleNamespace(text=f"<script>window.INITIAL_STATE={json.dumps(st)};</script>", status_code=200, url=url)
+
+                self.http.get = fake_get
+
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+        y = YAlreadyFuzzy(cfg, lambda m: None, None, lambda **k: None)
+        y.set_checkpoint({
+            "ranges": [[4_000_000, 12_000_000, 1, 1, None, None, None, 0]],
+            "range_meta": {"4000000:12000000:r1": {"parent_total": 1000, "plateau_streak": 0, "fuzzy": True}},
+            "split_active": True,
+            "index": 0,
+            "pages": 1,
+            "total": 1000,
+            "done_steps": 1,
+            "planned_steps": 10,
+            "ids": [],
+        })
+        list(y.listings())
+        # Не должно быть ни одного ценового деления [4M..8M] / [8M..12M] — только area 30–50 и 50–70!
+        self.assertEqual(calls, [
+            (4_000_000, 12_000_000, 30, 70),
+            (4_000_000, 12_000_000, 30, 50),
+            (4_000_000, 12_000_000, 50, 70),
+        ])
+
+    def test_partial_continue_skips_completed_house_category_and_fresh_start_runs_all(self):
+        """При продолжении partial-прогона полностью собранная категория house (100%, truncated=False)
+        пропускается, докачивается только неполный flat. При новом start() собираются обе категории."""
+        cfg = settings.load()
+        cfg["filters"]["property_types"] = ["flat", "house"]
+        settings.save(cfg)
+
+        flat_rows = listings("yandex", 20, seed=940)
+        for i, r in enumerate(flat_rows):
+            r["source_id"] = f"9700{i:02d}"
+        flat_offers = [yandex_offer(r) for r in flat_rows]
+
+        house_rows = listings("yandex", 5, seed=941)
+        for i, r in enumerate(house_rows):
+            r["source_id"] = f"9800{i:02d}"
+            r["property_type"] = "house"
+        house_offers = []
+        for r in house_rows:
+            ho = yandex_offer(r)
+            ho["offerCategory"] = "HOUSE"
+            ho["house"] = {"houseType": "HOUSE"}
+            house_offers.append(ho)
+
+        ctl = {"flat_incomplete": True}
+        calls = []
+
+        class YPartialCat(Yandex):
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def _load(self, index, price_min=None, price_max=None, category="flat", rooms=None,
+                      area_min=None, area_max=None, bbox=None):
+                calls.append((category, index))
+                if category == "house":
+                    return house_offers, {"totalItems": 5, "totalPages": 1}
+                if ctl["flat_incomplete"]:
+                    return flat_offers[:18], {"totalItems": 20, "totalPages": 1}  # 90% < 95% -> partial
+                return flat_offers, {"totalItems": 20, "totalPages": 1}
+
+        runner.SCRAPERS["yandex"] = YPartialCat
+        self.mgr.start(["yandex"])
+        _wait_idle(self.mgr)
+
+        st1 = self.mgr.snapshot()["status"]["yandex"]
+        self.assertEqual(st1["state"], "partial")
+        self.assertTrue(st1["can_continue"])
+        self.assertEqual(calls.count(("flat", 0)), 1)
+        self.assertEqual(calls.count(("house", 0)), 1)
+
+        # Продолжаем partial-прогон: flat докачивается, house пропускается!
+        calls.clear()
+        ctl["flat_incomplete"] = False
+        server.run_continue({"run_id": st1["run_id"]})
+        _wait_idle(self.mgr)
+
+        st2 = self.mgr.snapshot()["status"]["yandex"]
+        self.assertEqual(st2["state"], "done")
+        self.assertEqual(calls.count(("flat", 0)), 1)
+        self.assertEqual(calls.count(("house", 0)), 0, f"house 5/5 не должен перекачиваться: {calls}")
+
+        # Новый обычный start(): обе категории собираются заново с нуля
+        calls.clear()
+        self.mgr.start(["yandex"])
+        _wait_idle(self.mgr)
+        self.assertEqual(calls.count(("flat", 0)), 1)
+        self.assertEqual(calls.count(("house", 0)), 1)
 
 
 class YandexBboxTests(Case):

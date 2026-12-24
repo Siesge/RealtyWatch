@@ -748,6 +748,130 @@ class RetryAndResumeDbStateTests(Case):
         self.assertNotIn("yandex", self.mgr.run_launch)
         self.assertNotEqual(self.mgr.snapshot()["status"]["yandex"].get("state"), "running")
 
+    def test_interrupted_status_is_resumable_everywhere_and_has_label(self):
+        self.assertIn("interrupted", runner.RESUMABLE_STATUSES)
+        self.assertEqual(runner.STATE_LABEL["interrupted"], "прерван")
+
+        c = con()
+        rid = c.execute(
+            "INSERT INTO runs(source, mode, started, status, pages, found, resume_state) VALUES(?,?,?,?,?,?,?)",
+            (
+                "yandex",
+                "auto",
+                "2026-12-24T10:00:00",
+                "running",
+                12,
+                140,
+                json.dumps({"started": "2026-12-24T10:00:00", "scraper": {"_steps": 12, "index": 12}}),
+            ),
+        ).lastrowid
+        # Имитируем ровно тот SQL, который выполняет app/main.py при старте после сбоя
+        c.execute(
+            "UPDATE runs SET status='interrupted', message='прервано: программа была закрыта во время сбора' "
+            "WHERE status='running'"
+        )
+        c.commit()
+        row_after = c.execute("SELECT status, resume_state FROM runs WHERE id=?", (rid,)).fetchone()
+        c.close()
+
+        self.assertEqual(row_after["status"], "interrupted")
+        self.assertTrue(row_after["resume_state"], "main.py не должен затирать resume_state")
+
+        fresh_mgr = runner.RunManager()
+        old_mgr = server.manager
+        server.manager = fresh_mgr
+        try:
+            st = fresh_mgr.snapshot()["status"]["yandex"]
+            self.assertEqual(st["state"], "interrupted")
+            self.assertTrue(st["can_continue"])
+
+            api_runs = server.runs()
+            self.assertTrue(api_runs[0]["can_continue"])
+
+            c = con()
+            launch_rows = purge.launches(c)
+            c.close()
+            self.assertTrue(launch_rows[0]["runs"][0]["can_continue"])
+        finally:
+            server.manager = old_mgr
+
+    def test_periodic_resume_state_saved_during_run_with_throttle_and_category_flush(self):
+        rows = listings("yandex", 6, seed=915)
+        fake_clock = {"t": 100.0}
+        observed = []
+
+        class YStep(Yandex):
+            def wait(self):
+                pass
+
+            def close(self):
+                pass
+
+            def listings(self):
+                # Шаг 1: сохраняется сразу (первый шаг)
+                self.save_checkpoint(active_category="flat", done_categories=[], page_idx=1)
+                c = con()
+                observed.append(("step1", c.execute("SELECT resume_state, status FROM runs ORDER BY id DESC LIMIT 1").fetchone()))
+                c.close()
+
+                # Шаг 2 (+2 с, та же категория): троттлинг — в БД ещё шаг 1
+                fake_clock["t"] += 2.0
+                self.save_checkpoint(active_category="flat", done_categories=[], page_idx=2)
+                c = con()
+                observed.append(("step2", c.execute("SELECT resume_state, status FROM runs ORDER BY id DESC LIMIT 1").fetchone()))
+                c.close()
+
+                # Шаг 3 (+1 с, сменилась категория): сбрасывается немедленно несмотря на троттлинг
+                fake_clock["t"] += 1.0
+                self.save_checkpoint(active_category="house", done_categories=["flat"], page_idx=3)
+                c = con()
+                observed.append(("step3", c.execute("SELECT resume_state, status FROM runs ORDER BY id DESC LIMIT 1").fetchone()))
+                c.close()
+
+                # Шаг 4 (+16 с, та же категория): истёк интервал 15 с -> сохраняется
+                fake_clock["t"] += 16.0
+                self.save_checkpoint(active_category="house", done_categories=["flat"], page_idx=4)
+                c = con()
+                observed.append(("step4", c.execute("SELECT resume_state, status FROM runs ORDER BY id DESC LIMIT 1").fetchone()))
+                c.close()
+
+                # Шаг 5 (+20 с, БД бросает ошибку внутри on_step): сбор НЕ падает
+                fake_clock["t"] += 20.0
+                with patch.object(db, "retry_locked", side_effect=RuntimeError("simulated db error")):
+                    self.save_checkpoint(active_category="house", done_categories=["flat"], page_idx=5)
+
+                yield self._normalize(yandex_offer(rows[0]))
+                self.complete = True
+                self.declared = 1
+
+        runner.SCRAPERS["yandex"] = YStep
+        with patch.object(runner.time, "monotonic", side_effect=lambda: fake_clock["t"]):
+            self.mgr.start(["yandex"])
+            _wait_idle(self.mgr)
+
+        parsed = {name: (row["status"], json.loads(row["resume_state"])["scraper"]["page_idx"]) for name, row in observed}
+        self.assertEqual(parsed["step1"], ("running", 1))
+        self.assertEqual(parsed["step2"], ("running", 1))
+        self.assertEqual(parsed["step3"], ("running", 3))
+        self.assertEqual(parsed["step4"], ("running", 4))
+        self.assertEqual(self.mgr.snapshot()["status"]["yandex"]["state"], "done")
+
+        # Проверяем также, что при имитации жёсткого обрыва (running -> interrupted) сохранённый resume_state подхватывается
+        c = con()
+        rid = c.execute(
+            "INSERT INTO runs(source, mode, started, status, resume_state) VALUES(?,?,?,?,?)",
+            ("avito", "auto", "2026-12-24T12:00:00", "running", observed[3][1]["resume_state"]),
+        ).lastrowid
+        c.execute(
+            "UPDATE runs SET status='interrupted', message='прервано: программа была закрыта во время сбора' WHERE id=?",
+            (rid,),
+        )
+        c.commit()
+        r = c.execute("SELECT status, resume_state FROM runs WHERE id=?", (rid,)).fetchone()
+        c.close()
+        self.assertEqual(r["status"], "interrupted")
+        self.assertEqual(json.loads(r["resume_state"])["scraper"]["page_idx"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

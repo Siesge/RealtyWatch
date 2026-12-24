@@ -292,7 +292,7 @@ def current_lan_app_version() -> str:
 
         return updater.current_app_version()
     except Exception:
-        return "1.9.6"
+        return "1.9.7"
 
 
 def _raw_win32_adapters() -> list[dict]:

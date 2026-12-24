@@ -4,6 +4,7 @@ import json
 from datetime import datetime
 
 from . import db, dedupe, history, images, lan_sync, rules, runlog, settings, transfer
+from .runner import RESUMABLE_STATUSES
 
 
 def _bounds(date_from, date_to):
@@ -161,7 +162,7 @@ def launches(con, date_from=None, date_to=None, limit=400):
     by_key = {}
     for r in rows:
         raw_res = r.pop("resume_state", None)
-        r["can_continue"] = bool(raw_res) and r["status"] in ("error", "blocked", "partial", "stopped")
+        r["can_continue"] = bool(raw_res) and r["status"] in RESUMABLE_STATUSES
         r["has_log"] = r["id"] in have_log
         k = idx.get(r["id"])
         if k is not None and k in by_key:

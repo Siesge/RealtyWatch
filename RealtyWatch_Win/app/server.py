@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import about, alerts, db, dedupe, exchange, geo, history, images, lan_sync, offsale, paths, purge, regions, rules, runlog, sessions, settings, share, tiles, transfer, updater
 from .paths import EXPORTS, WEB
-from .runner import manager
+from .runner import RESUMABLE_STATUSES, manager
 from .scrapers import SCRAPERS
 
 app = FastAPI(title="RealtyWatch")
@@ -1530,7 +1530,7 @@ def runs():
     have_log = runlog.existing_ids()
     for r in rows:
         raw_res = r.pop("resume_state", None)
-        r["can_continue"] = bool(raw_res) and r["status"] in ("error", "blocked", "partial", "stopped") and not manager.running(r["source"])
+        r["can_continue"] = bool(raw_res) and r["status"] in RESUMABLE_STATUSES and not manager.running(r["source"])
         r["has_log"] = r["id"] in have_log
     return rows
 
