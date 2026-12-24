@@ -183,7 +183,20 @@
     <section id="view-settings" class="view hidden"></section>
 
     <div id="journal" class="journal collapsed">
-      <div class="j-head"><span title="Новые сообщения появляются сверху">Журнал</span><span id="jLast" class="j-last"></span><button id="jClose" class="link">Скрыть</button></div>
+      <div class="j-head">
+        <span title="Новые сообщения появляются сверху">Журнал</span>
+        <div class="j-filters" id="jFilters">
+          <button type="button" class="j-chip" data-j-src="cian" title="Показать сообщения ЦИАН (можно выбрать несколько)"><i class="sdot cian"></i>ЦИАН</button>
+          <button type="button" class="j-chip" data-j-src="avito" title="Показать сообщения Авито (можно выбрать несколько)"><i class="sdot avito"></i>Авито</button>
+          <button type="button" class="j-chip" data-j-src="yandex" title="Показать сообщения Яндекс (можно выбрать несколько)"><i class="sdot yandex"></i>Яндекс</button>
+          <button type="button" class="j-chip" data-j-src="db" title="Показать сообщения базы данных">База</button>
+          <button type="button" class="j-chip" data-j-src="lan" title="Показать сообщения локальной сети">Сеть</button>
+          <span class="j-sep" aria-hidden="true"></span>
+          <button type="button" class="j-chip warn" id="jWarnOnly" title="Показать только тревожные (оранжевые) сообщения — ⚠ и ⛔. Работает одновременно с фильтром источников">⚠ Тревожные</button>
+        </div>
+        <span id="jLast" class="j-last"></span>
+        <button id="jClose" class="link">Скрыть</button>
+      </div>
       <div class="j-body" id="jBody"></div>
     </div>
   </main>

@@ -6,6 +6,7 @@ import zipfile
 from pathlib import Path
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -14,10 +15,20 @@ from .paths import EXPORTS, WEB
 from .runner import RESUMABLE_STATUSES, manager
 from .scrapers import SCRAPERS
 
+DESC_PREVIEW_LEN = 320
+
 app = FastAPI(title="RealtyWatch")
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 
 MEDIA = {".webp": "image/webp", ".jpg": "image/jpeg", ".png": "image/png", ".avif": "image/avif"}
+
+
+def _json_response(payload):
+    return Response(
+        content=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        media_type="application/json",
+    )
 
 
 @app.get("/")
@@ -25,7 +36,7 @@ def index():
     return FileResponse(WEB / "index.html")
 
 
-def _format_listings(rows, hist, liked, disliked, notes, merged_keys, primaries, auto_map, have_img, imp_notes=None):
+def _format_listings(rows, hist, liked, disliked, notes, merged_keys, primaries, auto_map, have_img, imp_notes=None, full=False):
     """Единый формат выдачи объявлений для GET /api/listings и дельт после слияния/разделения."""
     imp_notes = imp_notes or {}
     for r in rows:
@@ -34,6 +45,12 @@ def _format_listings(rows, hist, liked, disliked, notes, merged_keys, primaries,
         raw = json.loads(r["raw"]) if r["raw"] else {}
         r["apartments"] = bool(raw.get("apartments") or raw.get("isApartments"))
         r.pop("raw", None)
+        desc = r.get("description") or ""
+        if not full and len(desc) > DESC_PREVIEW_LEN:
+            r["description"] = desc[:DESC_PREVIEW_LEN]
+            r["desc_truncated"] = True
+        else:
+            r["desc_truncated"] = False
         r["history"] = hist.get(key, [])
         r["liked"] = key in liked
         r["disliked"] = key in disliked
@@ -208,8 +225,7 @@ def filters_meta():
         con.close()
 
 
-@app.get("/api/listings")
-def listings(rooms=None):
+def listings(rooms=None, full=0):
     where_sql, params = _rooms_sql_clause(rooms)
     con = db.connect()
     try:
@@ -242,7 +258,58 @@ def listings(rooms=None):
         con.close()
     auto_map = dedupe.auto_group_map(rows=rows, target_keys=merged_keys) if merged_keys else {}
     have_img = images.existing_set()
-    return _format_listings(rows, hist, liked, disliked, notes, merged_keys, primaries, auto_map, have_img, imp_notes)
+    return _format_listings(rows, hist, liked, disliked, notes, merged_keys, primaries, auto_map, have_img, imp_notes, full=bool(full))
+
+
+@app.get("/api/listings")
+def listings_http(rooms: str | None = None, full: int = 0):
+    return _json_response(listings(rooms=rooms, full=full))
+
+
+@app.get("/api/listings/details")
+def listings_details(keys: str = ""):
+    """Полные описания (description) по запрошенным ключам src:id (ленивая подгрузка для модального окна)."""
+    pairs = []
+    for raw in (keys or "").split(","):
+        tok = raw.strip()
+        if ":" not in tok:
+            continue
+        s, sid = tok.split(":", 1)
+        if s and sid:
+            pairs.append((s, sid))
+    pairs = sorted(set(pairs))
+    if not pairs:
+        return _json_response({"items": {}})
+    con = db.connect()
+    out = {}
+    try:
+        for off in range(0, len(pairs), 400):
+            chunk = pairs[off:off + 400]
+            cond = " OR ".join("(source=? AND source_id=?)" for _ in chunk)
+            args = [x for pair in chunk for x in pair]
+            for r in con.execute(f"SELECT source, source_id, description FROM listings WHERE {cond}", args):
+                out[f"{r['source']}:{r['source_id']}"] = {"description": r["description"] or ""}
+    finally:
+        con.close()
+    return _json_response({"items": out})
+
+
+@app.get("/api/listings/search")
+def listings_search(q: str = ""):
+    """Поиск по полному description/title/address (для фраз длиннее 320-символьного превью)."""
+    needle = (q or "").strip().lower()
+    if len(needle) < 2:
+        return _json_response({"q": needle, "keys": []})
+    con = db.connect()
+    matched = []
+    try:
+        for r in con.execute("SELECT source, source_id, title, address, description FROM listings"):
+            blob = f"{r['title'] or ''} {r['address'] or ''} {r['description'] or ''}".lower()
+            if needle in blob:
+                matched.append(f"{r['source']}:{r['source_id']}")
+    finally:
+        con.close()
+    return _json_response({"q": needle, "keys": matched})
 
 
 def _mark(table, other, body):
@@ -368,13 +435,17 @@ def schedule_set(body: dict = Body(...)):
     return scheduler().update(body)
 
 
-@app.get("/api/changes")
 def changes(days: int = 7, baseline: int = 0, hours: float = 0, last: int = 0):
     con = db.connect()
     try:
         return history.changes(con, days, bool(baseline), hours=hours or None, last=bool(last))
     finally:
         con.close()
+
+
+@app.get("/api/changes")
+def changes_http(days: int = 7, baseline: int = 0, hours: float = 0, last: int = 0):
+    return _json_response(changes(days=days, baseline=baseline, hours=hours, last=last))
 
 
 @app.get("/api/last_update")
@@ -386,13 +457,17 @@ def last_update():
         con.close()
 
 
-@app.get("/api/dashboard")
 def dashboard(days: int = 0):
     con = db.connect()
     try:
         return history.dashboard(con, days or None)
     finally:
         con.close()
+
+
+@app.get("/api/dashboard")
+def dashboard_http(days: int = 0):
+    return _json_response(dashboard(days=days))
 
 
 @app.post("/api/recheck_removed")

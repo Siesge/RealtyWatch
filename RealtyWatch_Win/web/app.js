@@ -264,7 +264,49 @@ function renderRoomFilters(options) {
 }
 
 // ---------- данные: объявления → объекты ----------
-async function loadData() {
+let _loadInFlight = null, _loadPending = false, _loadTimer = null;
+const MAX_JOURNAL_DOM = 250;
+const J_SRCS = new Set();
+let J_WARN_ONLY = false;
+let SERVER_SEARCH_Q = "", SERVER_SEARCH_KEYS = null, _searchSeq = 0;
+
+function journalRowMatches(el) {
+  const srcOk = !J_SRCS.size || J_SRCS.has(el.dataset.src || "");
+  const warnOk = !J_WARN_ONLY || el.dataset.warn === "1";
+  return srcOk && warnOk;
+}
+
+function applyJournalFilter() {
+  const body = $("#jBody");
+  if (!body) return;
+  let visible = 0;
+  for (const el of body.querySelectorAll(".jl")) {
+    const show = journalRowMatches(el);
+    el.classList.toggle("hidden", !show);
+    if (show) visible++;
+  }
+  let empty = body.querySelector(".j-empty");
+  if (!visible && (J_SRCS.size || J_WARN_ONLY)) {
+    if (!empty) {
+      empty = document.createElement("div");
+      empty.className = "j-empty";
+      empty.textContent = "По выбранным фильтрам сообщений пока нет.";
+      body.appendChild(empty);
+    }
+  } else if (empty) {
+    empty.remove();
+  }
+}
+
+function scheduleLoadData(delayMs = 1500) {
+  if (_loadTimer) return;
+  _loadTimer = setTimeout(() => {
+    _loadTimer = null;
+    loadData();
+  }, delayMs);
+}
+
+async function _loadDataOnce() {
   const [rows, meta] = await Promise.all([
     api("/api/listings"),
     api("/api/filters/meta").catch(() => null),
@@ -282,6 +324,22 @@ async function loadData() {
   renderPresets();
   render();
   if (view === "dashboard") renderDashboard();
+}
+
+function loadData() {
+  if (_loadInFlight) {
+    _loadPending = true;
+    return _loadInFlight;
+  }
+  _loadInFlight = (async () => {
+    do {
+      _loadPending = false;
+      await _loadDataOnce();
+    } while (_loadPending);
+  })().finally(() => {
+    _loadInFlight = null;
+  });
+  return _loadInFlight;
 }
 
 function applyListingUpdates(updatedRows) {
@@ -417,10 +475,11 @@ function buildObjects() {
     const _impText = imported_notes.map(n => `${n.origin_name || ""} ${n.text || ""}`).join(" ").toLowerCase();
     const price = prices.length ? Math.min(...prices) : null;
     for (const i of items) {
-      const rawSrc = `${i.title}\0${i.address}\0${i.description}`;
-      if (i._lcSrc !== rawSrc) {
-        i._lcSrc = rawSrc;
-        i._lc = `${i.title} ${i.address} ${i.description}`.toLowerCase();
+      const t = i.title || "", a = i.address || "", d = i.description || "";
+      const sig = `${t.length}:${a.length}:${d.length}:${i.first_seen || ""}:${i.price || ""}:${d.slice(0, 16)}`;
+      if (i._lcKey !== sig) {
+        i._lcKey = sig;
+        i._lc = `${t} ${a} ${d}`.toLowerCase();
       }
     }
     const textParts = items.map(i => i._lc);
@@ -504,7 +563,7 @@ function matchObject(o, f, { ignoreZone = false, allowRemoved = false } = {}) {
     (!f.active || o.active || allowRemoved) && (!f.noCoords || o.lat == null) &&
     (!f.manual || o.manual_merged) && (!f.liked || o.liked) &&
     (hiddenOnly ? o.disliked : !(noDis && o.disliked)) &&
-    (!f.text || o.text.includes(f.text));
+    (!f.text || o.text.includes(f.text) || (SERVER_SEARCH_KEYS && SERVER_SEARCH_Q === f.text && o.items.some(i => SERVER_SEARCH_KEYS.has(`${i.source}:${i.source_id}`))));
 }
 
 function sortKey(o, s) {
@@ -530,8 +589,11 @@ function filtered(ignoreZone = false, f = readFilters()) {
 }
 
 function renderHeader(rows, zoneRows = null) {
-  const zr = zoneRows ?? filtered(true);
-  for (const z of ["A", "B", "C"]) $(`#zc-${z}`).textContent = zr.filter(o => o.zone === z).length;
+  const hideZoneCounts = zoneRows === null && ["runs", "imports", "settings", "dashboard"].includes(view);
+  if (!hideZoneCounts) {
+    const zr = zoneRows ?? filtered(true);
+    for (const z of ["A", "B", "C"]) $(`#zc-${z}`).textContent = zr.filter(o => o.zone === z).length;
+  }
   const likes = OBJS.filter(o => o.liked).length;
   $("#likeCount").textContent = likes || "";
   $("#hideCount").textContent = OBJS.filter(o => o.disliked).length || "";
@@ -542,14 +604,19 @@ function renderHeader(rows, zoneRows = null) {
     "это может быть новый объект рядом или тот же объект на другом сайте. Откройте «Скрытые»: эти карточки там первые, новые объявления подсвечены" : "";
   $("#fNoDisBox").classList.toggle("off", $("#fHidden").checked);  // в «Скрытых» галочка ни на что не влияет
   updateExportBtnUI();
-  const ppm = median(rows.map(o => o.price_m2).filter(Boolean));
-  const pr = median(rows.map(o => o.price).filter(Boolean));
-  const multi = rows.filter(o => o.sources.length > 1).length;
-  $("#kpis").innerHTML = ["runs", "imports", "settings", "dashboard", "changes"].includes(view) ? "" : `
+  const hideKpis = ["runs", "imports", "settings", "dashboard", "changes"].includes(view);
+  if (hideKpis) {
+    $("#kpis").innerHTML = "";
+  } else {
+    const ppm = median(rows.map(o => o.price_m2).filter(Boolean));
+    const pr = median(rows.map(o => o.price).filter(Boolean));
+    const multi = rows.filter(o => o.sources.length > 1).length;
+    $("#kpis").innerHTML = `
     <div class="kpi" title="Объектов по текущим фильтрам. Объявления одного объекта с разных сайтов объединены"><b>${rows.length}</b><span>${plural(rows.length, "объект", "объекта", "объектов")}</span></div>
     <div class="kpi gold" title="Медиана цены за м² по показанным объектам: половина дешевле, половина дороже"><b>${fmt(ppm)}</b><span>медиана, ₽/м²</span></div>
     <div class="kpi" title="Медианная цена показанных объектов"><b>${mln(pr)}</b><span>медиана, млн ₽</span></div>
     <div class="kpi" title="Сколько показанных объектов найдено сразу на двух или трёх сайтах"><b>${multi}</b><span>на 2+ сайтах</span></div>`;
+  }
   const by = ALL.reduce((m, r) => (m[r.source] = (m[r.source] || 0) + 1, m), {});
   const regGen = (SETTINGS && SETTINGS.region && (SETTINGS.region.genitive_name || SETTINGS.region.short_name || SETTINGS.region.display_name)) || "";
   $("#viewSub").textContent = view === "runs" ? "История запусков парсеров"
@@ -567,12 +634,14 @@ function render() {
     if (typeof paintChanges === "function") paintChanges();
     return;
   }
-  const rows = filtered();
+  const f = readFilters();
+  const rows = filtered(false, f);
+  const zoneRows = filtered(true, f);
   // «Только в видимой области карты» сужает список карточек, а карта рядом показывает всё по фильтрам:
   // иначе, сдвинув карту, вы увидели бы пустое место там, где квартиры есть
   const list = view === "cards" && !EVENT_FOCUS ? inArea(rows) : rows;
   renderEventFocusBar(rows);
-  renderHeader(list);
+  renderHeader(list, zoneRows);
   fitToolbar();
   if (view === "cards") renderCards(list, rows);
   if (view === "table") renderTable(rows);
@@ -739,7 +808,7 @@ function offers(o, inModal = false) {
 
 function media(o) {
   if (!o.img) return `<div class="media noimg" title="Фото не найдено на сайте — повторная попытка при следующем сборе">`;
-  return `<div class="media"><img src="/img/${encodeURIComponent(o.img.source)}/${encodeURIComponent(o.img.source_id)}" loading="lazy" alt=""
+  return `<div class="media"><img src="/img/${encodeURIComponent(o.img.source)}/${encodeURIComponent(o.img.source_id)}" loading="lazy" decoding="async" alt=""
     onerror="this.parentNode.classList.add('noimg');this.remove()">`;
 }
 
@@ -907,6 +976,29 @@ function _syncExportBanner(el) {
   }
 }
 
+const CARDS_PAGE = 120;
+let CARDS_LIMIT = CARDS_PAGE, _cardsFilterSig = "";
+
+function _syncMoreBtn(parent, cls, total, shown, onMore) {
+  let wrap = parent.querySelector(`:scope > .${cls}`);
+  const rem = total - shown;
+  if (rem <= 0) {
+    if (wrap) wrap.remove();
+    return;
+  }
+  const add = Math.min(CARDS_PAGE, rem);
+  const label = `Показать ещё +${add} (осталось ${rem})`;
+  if (!wrap) {
+    wrap = document.createElement("div");
+    wrap.className = `more-bar ${cls}`;
+    wrap.innerHTML = `<button type="button" class="btn-sec more-btn"></button>`;
+    parent.appendChild(wrap);
+  }
+  const btn = wrap.querySelector(".more-btn");
+  btn.textContent = label;
+  btn.onclick = onMore;
+}
+
 function renderCards(rows, mapRows = rows) {
   if (sideOn()) {
     if (!SIDE) { SIDE = makeMap("sideMap"); areaControl(SIDE).addTo(SIDE.map); }
@@ -918,7 +1010,12 @@ function renderCards(rows, mapRows = rows) {
     for (const k of CARD_DOM.keys()) if (!liveIds.has(k)) CARD_DOM.delete(k);
   }
   const el = $("#cardsList");
-  const LIMIT = 240;
+  const curSig = `${groupOn() ? 1 : 0}|${JSON.stringify(serializeFilters())}|${AREA.on ? "a" : ""}`;
+  if (_cardsFilterSig !== curSig) {
+    _cardsFilterSig = curSig;
+    CARDS_LIMIT = CARDS_PAGE;
+  }
+  const LIMIT = CARDS_LIMIT;
   if (PICK) {
     // выбранная квартира показывается, даже если её скрывают фильтры или лимит карточек
     const p = OBJS.find(o => o.id === PICK);
@@ -952,12 +1049,19 @@ function renderCards(rows, mapRows = rows) {
       flatBox.className = "cards flat";
       el.appendChild(flatBox);
     }
-    syncCardContainer(flatBox, rows.slice(0, LIMIT * 2));
+    const flatLimit = LIMIT * 2;
+    syncCardContainer(flatBox, rows.slice(0, flatLimit));
+    _syncMoreBtn(el, "flat-more", rows.length, Math.min(rows.length, flatLimit), () => {
+      CARDS_LIMIT += CARDS_PAGE;
+      renderCards(rows, mapRows);
+    });
     _refreshCardMergeTips(el);
     return;
   }
   const oldFlat = el.querySelector(":scope > .cards.flat");
   if (oldFlat) oldFlat.remove();
+  const oldFlatMore = el.querySelector(":scope > .flat-more");
+  if (oldFlatMore) oldFlatMore.remove();
   const zones = Object.keys(ZONE);
   for (let zi = 0; zi < zones.length; zi++) {
     const z = zones[zi];
@@ -968,7 +1072,8 @@ function renderCards(rows, mapRows = rows) {
       continue;
     }
     const ppm = median(zr.map(o => o.price_m2).filter(Boolean)), pr = median(zr.map(o => o.price).filter(Boolean));
-    const subText = `${zr.length} ${plural(zr.length, "объект", "объекта", "объектов")} · медиана ${fmt(ppm)} ₽/м² · ${mln(pr)} млн ₽${zr.length > LIMIT ? ` · показаны первые ${LIMIT}` : ""}`;
+    const shownCnt = Math.min(zr.length, LIMIT);
+    const subText = `${zr.length} ${plural(zr.length, "объект", "объекта", "объектов")} · медиана ${fmt(ppm)} ₽/м² · ${mln(pr)} млн ₽${zr.length > shownCnt ? ` · показаны первые ${shownCnt}` : ""}`;
     if (!sec) {
       const tpl = document.createElement("template");
       tpl.innerHTML = `<section class="zone" data-zone="${z}"><div class="zone-head" title="${esc(ZONE_TIP[z])}"><div class="zone-mark ${z}">${z}</div>
@@ -986,6 +1091,10 @@ function renderCards(rows, mapRows = rows) {
       if (pEl && pEl.textContent !== subText) pEl.textContent = subText;
     }
     syncCardContainer(sec.querySelector(".cards"), zr.slice(0, LIMIT));
+    _syncMoreBtn(sec, "zone-more", zr.length, shownCnt, () => {
+      CARDS_LIMIT += CARDS_PAGE;
+      renderCards(rows, mapRows);
+    });
   }
   _refreshCardMergeTips(el);
 }
@@ -1044,27 +1153,55 @@ const COLS = [
   ["liked", "♥", o => (o.liked ? "♥" : o.disliked ? `<span class="dis-mark" title="Скрыта — отмечена «не нравится»">${ICON.dislike}</span>` : "") + (canSpotlight() ? ` <button type="button" class="icon-btn sm spotlight-btn tbl-spot" data-spot="${esc(o.id)}" title="Подсветить партнёру">${ICON.spot}</button>` : "")],
 ];
 
+const TABLE_PAGE = 200;
+let TABLE_LIMIT = TABLE_PAGE, _tableFilterSig = "";
+
 function renderTable(rows) {
+  const root = $("#view-table");
   if (!rows.length && !ALL.length) {
-    $("#view-table").innerHTML = '<div class="empty"><b>База пока пуста</b>Нажмите «Запустить» слева, чтобы собрать объявления</div>' + aboutTab("table");
+    root.innerHTML = '<div class="empty"><b>База пока пуста</b>Нажмите «Запустить» слева, чтобы собрать объявления</div>' + aboutTab("table");
     return;
   }
   if (!COLS.some(c => c[0] === tableSort[0])) tableSort = TSORT_DEF.slice();  // колонки больше нет
+  const filterSig = `${tableSort.join(":")}|${JSON.stringify(serializeFilters())}`;
+  if (_tableFilterSig !== filterSig) {
+    _tableFilterSig = filterSig;
+    TABLE_LIMIT = TABLE_PAGE;
+  }
   {
     const [k, d] = tableSort;
     const v = o => (k === "sources" ? o.sources.length : o[k]) ?? "";
     rows = [...rows].sort((a, b) => (v(a) > v(b) ? 1 : v(a) < v(b) ? -1 : 0) * d);
   }
-  $("#view-table").innerHTML = `<div class="panel"><table class="grid"><thead><tr>${COLS.map(c => `<th data-k="${c[0]}" class="${c[3] ? "num" : ""}" title="Клик — сортировать по колонке «${esc(c[1])}»; порядок запомнится">${c[1]}${tableSort[0] === c[0] ? (tableSort[1] > 0 ? " ↑" : " ↓") : ""}</th>`).join("")}</tr></thead>
-    <tbody>${rows.slice(0, 1500).map(o => `<tr class="${o.excluded ? "excl" : ""} ${SPOTLIGHT && SPOTLIGHT.id === o.id ? "spotlighted" : ""}" data-id="${esc(o.id)}" title="Клик — открыть карточку в подборке">${COLS.map(c => `<td class="${c[3] ? "num" : ""}">${c[2](o)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
-  $$("#view-table tbody tr").forEach(tr => tr.onclick = e => { if (!e.target.closest("a, button")) goToCard(tr.dataset.id); });
-  $$("#view-table .spotlight-btn").forEach(b => b.onclick = e => { e.stopPropagation(); spotlightObject(b.dataset.spot); });
-  $$("#view-table th").forEach(th => th.onclick = () => {
+  const shown = rows.slice(0, TABLE_LIMIT);
+  const rem = rows.length - shown.length;
+  const moreHtml = rem > 0
+    ? `<div class="more-bar tbl-more"><button type="button" class="btn-sec more-btn" id="tblMoreBtn">Показать ещё +${Math.min(TABLE_PAGE, rem)} (показано ${shown.length} из ${rows.length})</button></div>`
+    : "";
+  root.innerHTML = `<div class="panel"><table class="grid"><thead><tr>${COLS.map(c => `<th data-k="${c[0]}" class="${c[3] ? "num" : ""}" title="Клик — сортировать по колонке «${esc(c[1])}»; порядок запомнится">${c[1]}${tableSort[0] === c[0] ? (tableSort[1] > 0 ? " ↑" : " ↓") : ""}</th>`).join("")}</tr></thead>
+    <tbody>${shown.map(o => `<tr class="${o.excluded ? "excl" : ""} ${SPOTLIGHT && SPOTLIGHT.id === o.id ? "spotlighted" : ""}" data-id="${esc(o.id)}" title="Клик — открыть карточку в подборке">${COLS.map(c => `<td class="${c[3] ? "num" : ""}">${c[2](o)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>${moreHtml}`;
+  const tbody = root.querySelector("tbody");
+  if (tbody) tbody.onclick = e => {
+    const sb = e.target.closest(".spotlight-btn");
+    if (sb) { e.stopPropagation(); spotlightObject(sb.dataset.spot); return; }
+    if (e.target.closest("a, button")) return;
+    const tr = e.target.closest("tr[data-id]");
+    if (tr) goToCard(tr.dataset.id);
+  };
+  const thead = root.querySelector("thead");
+  if (thead) thead.onclick = e => {
+    const th = e.target.closest("th[data-k]");
+    if (!th) return;
     const k = th.dataset.k;
     tableSort = tableSort[0] === k ? [k, -tableSort[1]] : [k, 1];
     store.set("rw.tableSort", tableSort.join(":"));
     render();
-  });
+  };
+  const moreBtn = $("#tblMoreBtn");
+  if (moreBtn) moreBtn.onclick = () => {
+    TABLE_LIMIT += TABLE_PAGE;
+    renderTable(rows);
+  };
 }
 
 // ---------- карты ----------
@@ -1255,10 +1392,11 @@ function makeMap(el) {
   const reg = (SETTINGS && SETTINGS.region) || {};
   const center = Array.isArray(reg.center) ? reg.center : ((SETTINGS && SETTINGS.zone && SETTINGS.zone.center) || [44.49, 34.155]);
   const zoom = Number(reg.zoom) || 13;
-  const m = L.map(el, { zoomControl: true, attributionControl: true }).setView(center, zoom);
+  const renderer = L.canvas({ padding: 0.5 });
+  const m = L.map(el, { zoomControl: true, attributionControl: true, preferCanvas: true, renderer }).setView(center, zoom);
   L.tileLayer("/tiles/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" }).addTo(m);
   legend().addTo(m);
-  const M = { map: m, layer: L.layerGroup().addTo(m), zone: null, zoneBC: null, markers: {} };
+  const M = { map: m, layer: L.layerGroup().addTo(m), zone: null, zoneBC: null, markers: {}, renderer };
   lockControl(M).addTo(m);
   popupFollowsMouse(M);
   return M;
@@ -1346,7 +1484,9 @@ function drawMap(M, rows) {
   const keep = new Set(withCoords.map(o => o.id));
   for (const id of Object.keys(M.markers)) {
     if (!keep.has(id)) {
-      M.layer.removeLayer(M.markers[id]);
+      const old = M.markers[id];
+      if (old._halo) M.layer.removeLayer(old._halo);
+      M.layer.removeLayer(old);
       delete M.markers[id];
     }
   }
@@ -1359,30 +1499,52 @@ function drawMap(M, rows) {
     if (mk) {
       mk.obj = o;
       const ll = mk.getLatLng();
-      if (ll.lat !== o.lat || ll.lng !== o.lon) mk.setLatLng([o.lat, o.lon]);
+      if (ll.lat !== o.lat || ll.lng !== o.lon) {
+        mk.setLatLng([o.lat, o.lon]);
+        if (mk._halo) mk._halo.setLatLng([o.lat, o.lon]);
+      }
       if (mk._sig !== sig || mk._hl) {
         mk._hl = false;
         if (mk._cls !== cls) {
+          if (mk._halo) M.layer.removeLayer(mk._halo);
           M.layer.removeLayer(mk);
           mk = null;
         } else {
           mk.setStyle(st);
           mk._sig = sig;
+          if (mk._halo) mk._halo.setRadius(st.radius + 1.6);
         }
       }
       if (mk && mk.isPopupOpen()) mk.setPopupContent(markerPopupHtml(o));
     }
     if (!mk) {
-      mk = L.circleMarker([o.lat, o.lon], st)
+      let halo = null;
+      if (cls === "mk-all3") {
+        halo = L.circleMarker([o.lat, o.lon], {
+          radius: st.radius + 1.6,
+          color: "rgba(0,0,0,0.65)",
+          weight: 1.5,
+          fill: false,
+          interactive: false,
+          renderer: M.renderer,
+        }).addTo(M.layer);
+      }
+      mk = L.circleMarker([o.lat, o.lon], { ...st, renderer: M.renderer })
         .bindPopup(() => markerPopupHtml(mk.obj))
         .addTo(M.layer);
       mk.obj = o;
       mk._sig = sig;
       mk._cls = cls;
       mk._hl = false;
+      mk._halo = halo;
       mk.on("click", () => { M.clicked = mk; focusCard(mk.obj.id); });
       M.markers[o.id] = mk;
     }
+  }
+  const cont = M.map.getContainer();
+  if (cont) {
+    cont.dataset.markers = String(Object.keys(M.markers).length);
+    cont.dataset.halos = String(Object.values(M.markers).filter(m => m._halo).length);
   }
 }
 
@@ -1896,14 +2058,19 @@ function finishZoneEdit() {
 function highlight(id, fly) {
   if (!SIDE || !sideOn()) return;
   if (hl && SIDE.markers[hl]) {
-    SIDE.markers[hl]._hl = false;
-    SIDE.markers[hl].setStyle(markerStyle(SIDE.markers[hl].obj, false));
+    const prev = SIDE.markers[hl];
+    const prevSt = markerStyle(prev.obj, false);
+    prev._hl = false;
+    prev.setStyle(prevSt);
+    if (prev._halo) prev._halo.setRadius(prevSt.radius + 1.6);
   }
   hl = id;
   const mk = SIDE.markers[id];
   if (!mk) return;
+  const onSt = markerStyle(mk.obj, true);
   mk._hl = true;
-  mk.setStyle(markerStyle(mk.obj, true)).bringToFront();
+  if (mk._halo) mk._halo.setRadius(onSt.radius + 1.6).bringToFront();
+  mk.setStyle(onSt).bringToFront();
   if (fly) { SIDE.map.flyTo(mk.getLatLng(), Math.max(SIDE.map.getZoom(), 16), { duration: .6 }); mk.openPopup(); }
 }
 
@@ -2929,6 +3096,8 @@ function renderSessionSwitcher() {
 async function afterSessionChanged() {
   if (ZE) endZoneEdit();
   MERGE_PICK = null; PICK = null; EXPORT_PICK.clear(); IMP_BATCH_ID = null;
+  SERVER_SEARCH_Q = ""; SERVER_SEARCH_KEYS = null;
+  if (typeof FULL_DESC_CACHE !== "undefined") FULL_DESC_CACHE.clear();
   await loadSettings();
   await loadSessions();
   recenterMaps(SETTINGS);
@@ -4429,6 +4598,9 @@ async function poll() {
         const d = document.createElement("div");
         const warn = j.msg.includes("⚠"), ban = j.msg.includes("⛔"), human = j.msg.includes("НУЖНА РУЧНАЯ ПРОВЕРКА");
         d.className = "jl" + (warn || ban ? " warn" : "");
+        d.dataset.src = j.src || "";
+        d.dataset.warn = (warn || ban) ? "1" : "0";
+        if (!journalRowMatches(d)) d.classList.add("hidden");
         if (ban) {
           toast("warn", `${SRC[j.src]}: ограничение по IP`, j.msg.replace(/^⛔\s*/, ""));
           $("#jDot").classList.remove("hidden");
@@ -4441,20 +4613,23 @@ async function poll() {
         jAfter = j.n;
         if (j.msg.startsWith("🔔")) {
           toast("ok", "Изменения на рынке", j.msg.replace(/^🔔\s*изменения на рынке\s*(?:\([^)]*\))?:\s*/, ""), { label: "Показать", fn: () => setView("changes") });
-          loadData();
+          scheduleLoadData(1500);
           updateChangesBadge();
         }
-        if (j.msg.startsWith("сбор завершён")) loadData();
+        if (j.msg.startsWith("сбор завершён")) scheduleLoadData(1500);
         // уведомление о капче — только когда нужен человек (пазл Авито программа проходит сама); прочие ⚠ — точка у журнала
         if (human) toast("warn", `${SRC[j.src]}: нужна проверка`, "Пройдите капчу в появившемся окне браузера — сбор продолжится сам.");
         if (warn) $("#jDot").classList.remove("hidden");
         if ((j.msg.startsWith("старт") || j.msg.startsWith("продолжение сбора")) && view === "runs") renderRuns();
         if (j.msg.startsWith("завершено") || j.msg.startsWith("фото: загружено") || j.msg.startsWith("объединение дублей")) {
-          loadData();
+          scheduleLoadData(1500);
           if (view === "settings") renderDbInfo();
           if (view === "runs") renderRuns();
         }
       });
+      const jlRows = body.querySelectorAll(".jl");
+      for (let idx = jlRows.length - 1; idx >= MAX_JOURNAL_DOM; idx--) jlRows[idx].remove();
+      applyJournalFilter();
       const last = s.journal[s.journal.length - 1];
       $("#jLast").textContent = `${last.t} · ${SRC[last.src] || (last.src === "db" ? "База" : last.src === "lan" ? "Сеть" : "")}: ${last.msg}`;
     }
@@ -6884,7 +7059,7 @@ function impSnapshotCard(c) {
   const imgItem = (c.items || []).find(i => i.photo_url) || (c.items || [])[0];
   const imgUrl = imgItem && imgItem.photo_url ? imgItem.photo_url : null;
   const mediaHtml = imgUrl
-    ? `<div class="media"><img src="${esc(imgUrl)}" loading="lazy" alt="" onerror="this.parentNode.classList.add('noimg');this.remove()">`
+    ? `<div class="media"><img src="${esc(imgUrl)}" loading="lazy" decoding="async" alt="" onerror="this.parentNode.classList.add('noimg');this.remove()">`
     : `<div class="media noimg" title="Фото не сохранено">`;
   const pt = c.property_type || "flat";
   const rooms = c.rooms === 0 ? "студия" : (c.rooms ?? "—");
@@ -7338,6 +7513,7 @@ function renderPresets() {
 function resetFilters() {
   clearTimeout(_filterTimer);
   EVENT_FOCUS = null;
+  SERVER_SEARCH_Q = ""; SERVER_SEARCH_KEYS = null;
   // по умолчанию всё включено, кроме посёлков, «без координат», «объединённых», «Избранного» и «Скрытых»; «исключить дизлайки» — включено
   ROOMS_ALL = true;
   ROOMS_SELECTED = null;
@@ -7386,8 +7562,31 @@ $("#filters").addEventListener("input", e => {
   saveFilterState();
   renderPresets();
   clearTimeout(_filterTimer);
-  if (["text", "search", "number"].includes(e.target.type)) _filterTimer = setTimeout(render, 120);
-  else render();
+  if (["text", "search", "number"].includes(e.target.type)) {
+    _filterTimer = setTimeout(() => {
+      const q = ($("#fText").value || "").trim();
+      if (e.target.id === "fText") {
+        if (q.length < 3) {
+          SERVER_SEARCH_Q = "";
+          SERVER_SEARCH_KEYS = null;
+          render();
+          return;
+        }
+        const qLow = q.toLowerCase();
+        const my = ++_searchSeq;
+        render();
+        api(`/api/listings/search?q=${encodeURIComponent(q)}`).then(res => {
+          if (my !== _searchSeq) return;
+          if (($("#fText").value || "").trim().toLowerCase() !== qLow) return;
+          SERVER_SEARCH_Q = qLow;
+          SERVER_SEARCH_KEYS = new Set((res && res.keys) || []);
+          render();
+        }).catch(() => {});
+        return;
+      }
+      render();
+    }, 180);
+  } else render();
 });
 $("#btnReset").onclick = resetFilters;
 $("#sources").addEventListener("mouseleave", () => renderSources(LAST_STATUS));
@@ -7420,6 +7619,24 @@ $("#btnStop").onclick = () => {
   toast("warn", "Останавливаю сбор", "Текущая страница будет дочитана");
 };
 $("#jToggle").onclick = () => { $("#journal").classList.toggle("collapsed"); $("#jDot").classList.add("hidden"); };
+if ($("#jFilters")) {
+  $("#jFilters").addEventListener("click", e => {
+    const srcBtn = e.target.closest("[data-j-src]");
+    if (srcBtn) {
+      const s = srcBtn.dataset.jSrc;
+      if (J_SRCS.has(s)) J_SRCS.delete(s);
+      else J_SRCS.add(s);
+      srcBtn.classList.toggle("on", J_SRCS.has(s));
+      applyJournalFilter();
+      return;
+    }
+    if (e.target.closest("#jWarnOnly")) {
+      J_WARN_ONLY = !J_WARN_ONLY;
+      $("#jWarnOnly").classList.toggle("on", J_WARN_ONLY);
+      applyJournalFilter();
+    }
+  });
+}
 if ($("#lanBtn")) $("#lanBtn").onclick = () => openLanModal();
 if ($("#lanHistBtn")) $("#lanHistBtn").onclick = () => toggleLanDrawer();
 if ($("#lanDrawerBackdrop")) {

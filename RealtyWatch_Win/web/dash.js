@@ -909,13 +909,23 @@ async function saveObjectNote(o, rawText) {
   }
 }
 
+const FULL_DESC_CACHE = new Map();
+
+function _bestDesc(o) {
+  const getD = i => {
+    const k = `${i.source}:${i.source_id}`;
+    return FULL_DESC_CACHE.has(k) ? FULL_DESC_CACHE.get(k) : (i.description || "");
+  };
+  return o.manual_merged
+    ? (getD(o.p) || o.items.map(getD).find(Boolean) || "")
+    : (o.items.map(getD).sort((a, b) => b.length - a.length)[0] || "");
+}
+
 function openObject(id, focusNote = false) {
   const o = OBJS.find(x => x.id === id);
   if (!o) return;
   const changed = o.items.some(i => lastChange(i));
-  const desc = o.manual_merged
-    ? (o.p.description || o.items.map(i => i.description || "").find(Boolean) || "")
-    : (o.items.map(i => i.description || "").sort((a, b) => b.length - a.length)[0] || "");
+  const desc = _bestDesc(o);
   $("#modalBody").dataset.oid = o.id;
   $("#modalBody").innerHTML = `
     <div class="m-head">
@@ -953,8 +963,21 @@ function openObject(id, focusNote = false) {
       <button class="link sm" id="chObjScale"></button></div>
     <div class="chart-box tall"><canvas id="chObj"></canvas></div>
     <div class="m-hist">${priceTable(o)}</div>
-    ${desc ? `<details class="m-desc"><summary>Описание</summary><p>${esc(desc)}</p></details>` : ""}`;
+    ${desc ? `<details class="m-desc"><summary>Описание</summary><p id="objFullDesc">${esc(desc)}</p></details>` : ""}`;
   $("#modal").classList.remove("hidden");
+  const needFull = o.items.filter(i => i.desc_truncated && !FULL_DESC_CACHE.has(`${i.source}:${i.source_id}`));
+  if (needFull.length) {
+    const keysParam = needFull.map(i => `${i.source}:${i.source_id}`).join(",");
+    api(`/api/listings/details?keys=${encodeURIComponent(keysParam)}`).then(res => {
+      const items = (res && res.items) || {};
+      for (const [k, v] of Object.entries(items)) {
+        FULL_DESC_CACHE.set(k, (v && v.description) || "");
+      }
+      if ($("#modalBody")?.dataset?.oid !== o.id) return;
+      const pEl = $("#objFullDesc");
+      if (pEl) pEl.textContent = _bestDesc(o);
+    }).catch(() => {});
+  }
   drawObjectChart(o);
   const ta = $("#objNote");
   $("#noteSave").onclick = () => saveObjectNote(o, ta.value);

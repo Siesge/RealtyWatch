@@ -151,6 +151,8 @@ MIGRATIONS = {
 INDEXES = """
 CREATE INDEX IF NOT EXISTS ix_obj ON listings(object_id);
 CREATE INDEX IF NOT EXISTS ix_match ON listings(rooms, floor);
+CREATE INDEX IF NOT EXISTS ix_listings_first_seen ON listings(first_seen DESC);
+CREATE INDEX IF NOT EXISTS ix_listings_active ON listings(active);
 CREATE INDEX IF NOT EXISTS ix_ev ON events(ts);
 CREATE INDEX IF NOT EXISTS ix_ev_l ON events(source, source_id);
 CREATE INDEX IF NOT EXISTS ix_mm_g ON manual_merges(group_id);

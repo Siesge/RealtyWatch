@@ -2,6 +2,7 @@
 Неудачные загрузки повторяются (после сбора, при запуске, по кнопке) — до MAX_TRIES попыток на фото."""
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from curl_cffi import requests as cffi
@@ -12,9 +13,17 @@ from .paths import IMAGES
 MAX_TRIES = 6
 EXTS = {"image/webp": "webp", "image/jpeg": "jpg", "image/png": "png", "image/avif": "avif"}
 REFERER = {"cian": "https://www.cian.ru/", "yandex": "https://realty.yandex.ru/", "avito": "https://www.avito.ru/"}
+_EXISTING_TTL_S = 2.0
 
 _lock = threading.Lock()
 _running = False
+_existing_lock = threading.Lock()
+_existing_cache = {}
+
+
+def _invalidate_existing_cache():
+    with _existing_lock:
+        _existing_cache.clear()
 
 
 def local_path(source, source_id):
@@ -43,16 +52,42 @@ def download(source, source_id, url, session=None):
     tmp = folder / f"{source_id}.part"
     tmp.write_bytes(r.content)
     tmp.replace(folder / f"{source_id}.{EXTS.get(ctype, 'jpg')}")
+    _invalidate_existing_cache()
     return True
 
 
 def existing_set(sources=None):
-    """Множество (source, source_id), для которых локальное фото уже на месте (один обход папок)."""
+    """Множество (source, source_id), для которых локальное фото уже на месте (кэшируется по mtime папок и короткому TTL)."""
     exts = set(EXTS.values())
-    found = set()
     if not IMAGES.exists():
-        return found
-    folders = list(sources) if sources else [e.name for e in os.scandir(IMAGES) if e.is_dir()]
+        _invalidate_existing_cache()
+        return set()
+    try:
+        root_mtime = os.stat(IMAGES).st_mtime_ns
+    except OSError:
+        return set()
+    if sources:
+        folders = sorted({str(s) for s in sources})
+        cache_key = (str(IMAGES), tuple(folders))
+    else:
+        with os.scandir(IMAGES) as it:
+            folders = sorted(e.name for e in it if e.is_dir())
+        cache_key = (str(IMAGES), None)
+    sig_parts = [root_mtime]
+    for src in folders:
+        folder = IMAGES / src
+        try:
+            st = os.stat(folder)
+            sig_parts.append((src, st.st_mtime_ns))
+        except OSError:
+            continue
+    sig = tuple(sig_parts)
+    now_m = time.monotonic()
+    with _existing_lock:
+        hit = _existing_cache.get(cache_key)
+        if hit and hit["sig"] == sig and (now_m - hit["ts"]) < _EXISTING_TTL_S:
+            return set(hit["data"])
+    found = set()
     for src in folders:
         folder = IMAGES / src
         if not folder.is_dir():
@@ -62,6 +97,8 @@ def existing_set(sources=None):
                 stem, _, ext = e.name.rpartition(".")
                 if stem and ext in exts and e.is_file():
                     found.add((src, stem))
+    with _existing_lock:
+        _existing_cache[cache_key] = {"sig": sig, "ts": now_m, "data": frozenset(found)}
     return found
 
 

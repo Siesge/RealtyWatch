@@ -469,10 +469,10 @@ class KitchenAndBuildYearFilterTests(Case):
         page.click('.nav button[data-view="table"]')
         page.wait_for_function("() => document.querySelectorAll('#view-table tbody tr').length === 2", timeout=5000)
 
-        # Вкладка «Карта» + реальная загрузка тайлов через /tiles/{z}/{x}/{y}.png
+        # Вкладка «Карта» + реальная загрузка тайлов через /tiles/{z}/{x}/{y}.png (Canvas renderer v1.9.9)
         page.click('.nav button[data-view="map"]')
         page.wait_for_function(
-            "() => document.querySelectorAll('#map path.leaflet-interactive:not([stroke-dasharray])').length === 2",
+            "() => document.querySelectorAll('#map canvas.leaflet-zoom-animated').length >= 1 && document.getElementById('map')?.dataset.markers === '2'",
             timeout=5000,
         )
         deadline_tiles = time.time() + 5.0

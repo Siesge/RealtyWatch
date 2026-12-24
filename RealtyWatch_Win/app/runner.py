@@ -22,6 +22,7 @@ LONG_GAP_DAYS, LONG_GAP_MAX_DROP = 7.0, 0.65
 LONG_GAP_MIN_RUNS, LONG_GAP_HISTORY_WINDOW, LONG_GAP_MIN_COLLECTED_RATIO = 3, 5, 0.70
 RESUMABLE_STATUSES = ("error", "blocked", "partial", "stopped", "interrupted")
 RESUME_SAVE_INTERVAL_S = 15.0
+SNAPSHOT_JOURNAL_LIMIT = 100
 SOURCE_LABEL = {"cian": "ЦИАН", "avito": "Авито", "yandex": "Яндекс"}
 STATE_LABEL = {
     "done": "готово",
@@ -273,7 +274,7 @@ class RunManager:
             return {
                 "session_id": self.session_id,
                 "status": status_out,
-                "journal": [j for j in self.journal if j["n"] > after],
+                "journal": list(self.journal)[-SNAPSHOT_JOURNAL_LIMIT:] if not after else [j for j in self.journal if j["n"] > after],
             }
 
     def _retry_pause(self, retry_num, stop):
