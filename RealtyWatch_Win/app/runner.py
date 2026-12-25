@@ -530,6 +530,12 @@ class RunManager:
                     if stop.is_set():
                         state, message = "stopped", "остановлено пользователем"
                         break
+                    if is_blocked and "не пройдена вовремя" in str(e).lower():
+                        state = "blocked"
+                        message = "ожидание ручной проверки истекло — автоповтор пропущен, нажмите «Продолжить», когда будете у экрана"
+                        lg(f"⚠ {message}")
+                        rl.line(message)
+                        break
                     if retries_left > 0:
                         retries_left -= 1
                         retry_num += 1

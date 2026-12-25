@@ -2367,6 +2367,7 @@ async function renderSettings() {
       ${field("ЦИАН", modeSel("cian"), modeHint)}
       ${field("Авито", modeSel("avito"), "Авито блокирует быстрые HTTP-запросы, поэтому в режиме <b>авто</b> он сразу работает через браузер: листает выдачу и открывает объявления, как человек. <b>Только HTTP</b> для Авито не сработает. Это самый медленный сайт.")}
       ${field("Яндекс", modeSel("yandex"), "Яндекс обычно стабильно отвечает на быстрые HTTP-запросы.")}
+      ${field("Авито: автоподгонка под объём выдачи", sw("aAutoPages", s.avito.auto_max_pages !== false), "Автоматически поднимает лимит страниц до 100 и при большем объёме делит выдачу по цене (pmin/pmax), чтобы Авито доходил сам.")}
       ${field("Авито: страниц объявлений за прогон", `<input type="number" id="sAvDet" value="${s.avito.max_details}">`, "Сколько новых объявлений Авито открывать за один сбор (ради координат и вида ремонта). Остальные — в следующий раз. Больше — дольше и выше риск ограничения IP.")}
       ${field("Авито: пауза между запросами, с", `<span class="pair"><input type="number" step="1" min="1" id="sAvD0" value="${s.avito.delay[0]}"><i>—</i><input type="number" step="1" min="1" id="sAvD1" value="${s.avito.delay[1]}"></span>`,
         "Случайная пауза в этом диапазоне перед каждым запросом. При ограничении IP растёт сама в ~1,5 раза и сохраняется. " +
@@ -2949,6 +2950,7 @@ async function saveSettings() {
   if ($("#sCianHost") && $("#sCianHost").value.trim()) s.cian.host = $("#sCianHost").value.trim();
   if ($("#sAvitoUrl") && $("#sAvitoUrl").value.trim()) s.avito.search_url = $("#sAvitoUrl").value.trim();
   if ($("#sAvitoStrict")) s.avito.strict_prefix = $("#sAvitoStrict").checked;
+  if ($("#aAutoPages")) s.avito.auto_max_pages = $("#aAutoPages").checked;
   if ($("#sYandexPath") && $("#sYandexPath").value.trim()) s.yandex.region_path = $("#sYandexPath").value.trim();
   if ($("#sYandexRgid")) s.yandex.city_rgid = $("#sYandexRgid").value.trim();
   s.avito.max_details = +$("#sAvDet").value;

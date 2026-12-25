@@ -99,6 +99,7 @@ DEFAULTS = {
             "max_details": 150,
             "delay": [6.0, 10.0], "delay_base": [6.0, 10.0], "max_verify": 20,
             "max_pages": 60,
+            "auto_max_pages": True,
         },
         "yandex": {"enabled": True, "mode": "auto", "region_path": "yalta", "city_rgid": "682310", "delay": [2.5, 6.0], "max_pages": 80},
     },

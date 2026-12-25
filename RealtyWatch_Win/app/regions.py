@@ -7,7 +7,7 @@ import urllib.request
 
 from . import geo, geo_catalog, settings
 
-USER_AGENT = "RealtyWatch/1.9.10 (desktop region setup)"
+USER_AGENT = "RealtyWatch/1.9.11 (desktop region setup)"
 _REVERSE_CACHE = {}
 _REVERSE_CACHE_MAX = 256
 
@@ -751,7 +751,7 @@ def resolve_location(payload):
             y_slug = geo_catalog.yandex_slug(short)
             sites = {
                 "cian": {"region": cian_rid, "host": c_host},
-                "avito": {"search_url": f"https://www.avito.ru/{a_slug}/kvartiry/prodam", "strict_prefix": False},
+                "avito": {"search_url": f"https://www.avito.ru/{a_slug}/kvartiry/prodam", "strict_prefix": False, "auto_max_pages": True},
                 "yandex": {"region_path": y_slug, "city_rgid": ""},
             }
 
@@ -1026,7 +1026,7 @@ def resolve_from_map(payload):
 
         sites = {
             "cian": {**cian_cfg, "max_pages": 80},
-            "avito": {"search_url": f"https://www.avito.ru/{a_slug}/kvartiry/prodam", "strict_prefix": False, "max_pages": 60},
+            "avito": {"search_url": f"https://www.avito.ru/{a_slug}/kvartiry/prodam", "strict_prefix": False, "max_pages": 60, "auto_max_pages": True},
             "yandex": {**y_cfg, "max_pages": 80},
         }
         subj_label = subj["name"] if subj else "регион"

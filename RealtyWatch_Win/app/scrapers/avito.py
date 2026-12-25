@@ -194,6 +194,9 @@ class Avito(Scraper):
     BLOCKED_JS = captcha.OVERLAY_JS
     detail_fields = ("lat", "lon", "address", "description", "renovation", "renovation_raw", "building_type",
                      "build_year", "floors", "living_area", "kitchen_area", "details_fetched", "published_at")
+    AVITO_HARD_PAGE_CAP = 100  # реальный потолок пагинации Авито на один поисковый запрос
+    MAX_PRICE_SPLIT_DEPTH = 8
+    MIN_PRICE_SPAN = 200_000
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
@@ -227,16 +230,18 @@ class Avito(Scraper):
         head = (html or "")[:6000]
         return "Доступ ограничен" in head or "firewall-container" in (html or "")[:50000] or "/blocked" in url
 
-    def _page_url(self, page, base_url=None):
+    def _page_url(self, page, base_url=None, pmin=None, pmax=None):
         f = self.cfg["filters"]
         parts = urlsplit(base_url or self.site["search_url"])
         # Сохраняем пользовательские параметры готовой ссылки из браузера (например, f=... для этажа/апартаментов),
         # обновляя только управляемые программой pmin, pmax, s и p.
         q = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in ("pmin", "pmax", "s", "p")]
-        if f.get("price_min") is not None:
-            q.append(("pmin", f["price_min"]))
-        if f.get("price_max") is not None:
-            q.append(("pmax", f["price_max"]))
+        eff_pmin = f.get("price_min") if pmin is None else pmin
+        eff_pmax = f.get("price_max") if pmax is None else pmax
+        if eff_pmin is not None:
+            q.append(("pmin", eff_pmin))
+        if eff_pmax is not None:
+            q.append(("pmax", eff_pmax))
         q.append(("s", 104))  # s=104 — по дате
         if page > 1:
             q.append(("p", page))
@@ -322,10 +327,10 @@ class Avito(Scraper):
     def _cards(doc):
         return {it.get("data-item-id"): it for it in doc.xpath(_SERP_CARDS) if it.get("data-item-id")} if doc is not None else {}
 
-    def _load_page(self, page, base_url=None):
+    def _load_page(self, page, base_url=None, pmin=None, pmax=None):
         """Страница выдачи: (заявлено сайтом, [(номер, данные для поисковиков или None, карточка или None)], сводка).
         Карточки — со страницы после загрузки и из ответа сервера: что есть хоть где-то, то и берётся."""
-        res = self._get_search_html(self._page_url(page, base_url=base_url), page)
+        res = self._get_search_html(self._page_url(page, base_url=base_url, pmin=pmin, pmax=pmax), page)
         dom_html, raw_html = res if isinstance(res, tuple) else (res, None)
         self._last_html = (dom_html, raw_html)
         doc = lxml.html.fromstring(dom_html)
@@ -350,14 +355,70 @@ class Avito(Scraper):
         if len(cats) == 1 and cats[0][0] == "flat":
             yield from self._listings_for_url(cats[0][1], "flat")
             return
+        limit = int(self.site.get("max_pages", 60))
+        auto_pages = bool(self.site.get("auto_max_pages", True))
         if self.checkpoint.get("pass_finished"):
+            prev_stats = dict(self.checkpoint.get("cat_stats") or {})
+            prev_cks = {k: dict(v) for k, v in (self.checkpoint.get("cat_cks") or {}).items() if isinstance(v, dict)}
+            prev_seen_all = list(self.checkpoint.get("seen_all") or ())
+            keep_done = []
+            keep_stats = {}
+            keep_cks = {}
+            resume_cks = {}
+            for kind, _ in cats:
+                st = prev_stats.get(kind)
+                if not isinstance(st, dict):
+                    continue
+                pg_next = int(st.get("page") or 1)
+                pgs = int(st.get("pages") or 1)
+                lim = int(st.get("limit") or limit)
+                decl = st.get("declared")
+                found = int(st.get("found") or 0)
+                is_complete = (
+                    not st.get("truncated_by_cap")
+                    and pg_next > pgs
+                    and (decl is None or found > 0 or decl == 0)
+                )
+                if is_complete:
+                    keep_done.append(kind)
+                    keep_stats[kind] = dict(st)
+                    if kind in prev_cks:
+                        keep_cks[kind] = prev_cks[kind]
+                elif (
+                    not st.get("split_active")
+                    and pg_next > 1
+                    and pg_next <= pgs <= self.AVITO_HARD_PAGE_CAP
+                    and (auto_pages or limit > lim)
+                    and (kind in prev_cks or prev_seen_all)
+                ):
+                    if kind in prev_cks:
+                        rck = dict(prev_cks[kind])
+                        rck.pop("pass_finished", None)
+                    else:
+                        rck = {
+                            "page": pg_next,
+                            "pages": pgs,
+                            "declared": decl,
+                            "root_declared": decl,
+                            "seen": list(prev_seen_all),
+                            "last_limit": lim,
+                            "auto_logged_lim": lim,
+                        }
+                    resume_cks[kind] = rck
             self.checkpoint.clear()
+            if keep_done or resume_cks:
+                self.checkpoint["done_categories"] = keep_done
+                self.checkpoint["cat_stats"] = keep_stats
+                self.checkpoint["cat_cks"] = {**keep_cks, **resume_cks}
+                self.checkpoint["seen_all"] = prev_seen_all
+                self.checkpoint["active_category"] = None
+                self.checkpoint["cat_ck"] = {}
         done_cats = list(self.checkpoint.get("done_categories") or [])
         active_cat = self.checkpoint.get("active_category")
         cat_ck = dict(self.checkpoint.get("cat_ck") or {})
         cat_stats = dict(self.checkpoint.get("cat_stats") or {})
+        cat_cks = {k: dict(v) for k, v in (self.checkpoint.get("cat_cks") or {}).items() if isinstance(v, dict)}
         seen_all = set(self.checkpoint.get("seen_all") or ())
-        limit = self.site.get("max_pages", 60)
 
         def _persist_multi(next_active, next_cat_ck):
             self.save_checkpoint(
@@ -365,6 +426,7 @@ class Avito(Scraper):
                 active_category=next_active,
                 cat_ck=dict(next_cat_ck),
                 cat_stats=dict(cat_stats),
+                cat_cks={k: dict(v) for k, v in cat_cks.items()},
                 seen_all=sorted(seen_all),
             )
 
@@ -373,7 +435,7 @@ class Avito(Scraper):
                 self.log(f"категория Авито: {kind} — уже собрана, пропускаю")
                 continue
             if active_cat != kind:
-                cat_ck = {}
+                cat_ck = dict(cat_cks.get(kind) or {})
                 active_cat = kind
                 _persist_multi(active_cat, cat_ck)
             self.log(f"категория Авито: {kind}")
@@ -390,6 +452,7 @@ class Avito(Scraper):
             ):
                 yield item
             cat_stats[kind] = dict(res_holder)
+            cat_cks[kind] = dict(cat_ck)
             done_cats.append(kind)
             active_cat = None
             cat_ck = {}
@@ -417,9 +480,9 @@ class Avito(Scraper):
             pct = round(100.0 * read / pgs) if pgs else 0
             part = f"{kind} {read}/{pgs} (~{pct}%)"
             all_parts.append(part)
-            if pg_next <= pgs:
+            if pg_next <= pgs or st.get("truncated_by_cap"):
                 incomplete_parts.append(part)
-                if pgs > lim:
+                if pgs > lim or st.get("truncated_by_cap"):
                     has_limit_trunc = True
             elif decl is None:
                 incomplete_parts.append(f"{kind}: нет числа объявлений")
@@ -438,26 +501,68 @@ class Avito(Scraper):
         else:
             self.complete = True
             self.incomplete_reason = ""
-        self.checkpoint["pass_finished"] = True
+        self.save_checkpoint(pass_finished=True, active_category="done")
 
     def _listings_for_url(self, base_url, default_pt="flat", use_checkpoint=True, external_seen=None,
                           ck_state=None, on_save=None, defer_finish=False, result_out=None):
         ck = ck_state if ck_state is not None else (self.checkpoint if use_checkpoint else {})
+        limit = int(self.site.get("max_pages", 60))
+        auto_pages = bool(self.site.get("auto_max_pages", True))
         if ck_state is None and use_checkpoint and ck.get("pass_finished"):
-            ck.clear()
+            prev_pg = int(ck.get("page", 1))
+            prev_pgs = int(ck.get("pages", 1))
+            prev_lim = int(ck.get("last_limit") or limit)
+            can_cont_tail = (
+                not ck.get("split_active")
+                and prev_pg <= prev_pgs <= self.AVITO_HARD_PAGE_CAP
+                and (auto_pages or limit > prev_lim)
+            )
+            if can_cont_tail:
+                ck.pop("pass_finished", None)
+            else:
+                ck.clear()
+
+        f = self.cfg["filters"]
+        root_lo = f.get("price_min")
+        root_hi = f.get("price_max")
+        if "ranges" in ck and ck["ranges"]:
+            ranges = [[r[0], r[1], int(r[2])] for r in ck["ranges"]]
+        else:
+            ranges = [[root_lo, root_hi, 0]]
+        split_active = bool(ck.get("split_active", False))
         page = int(ck.get("page", 1))
         pages = int(ck.get("pages", 1))
-        limit = self.site.get("max_pages", 60)
         seen = set(ck.get("seen") or ())
         if external_seen is not None and not seen:
             seen = set()
+        range_seen = set(ck.get("range_seen") or ())
         declared = ck.get("declared")
+        root_declared = ck.get("root_declared", declared)
+        done_ranges = int(ck.get("done_ranges", 0))
+        truncated_by_cap = bool(ck.get("truncated_by_cap", False))
+        total_steps_done = int(ck.get("total_steps_done", 0))
+        eff_limit = max(limit, min(pages, self.AVITO_HARD_PAGE_CAP)) if (auto_pages and pages > limit) else limit
+        auto_logged_lim = int(ck.get("auto_logged_lim", limit))
         prefix = self._region_prefix()
 
-        def _save_cat(p_val, pgs_val, decl_val, seen_set):
+        def _save_cat(p_val, pgs_val, decl_val, seen_set, rngs=None, r_seen=None):
             if not use_checkpoint:
                 return
-            payload = dict(page=p_val, pages=pgs_val, declared=decl_val, seen=sorted(seen_set))
+            payload = dict(
+                page=p_val,
+                pages=pgs_val,
+                declared=decl_val,
+                root_declared=root_declared,
+                seen=sorted(seen_set),
+                range_seen=sorted(r_seen if r_seen is not None else range_seen),
+                ranges=[list(r) for r in (rngs if rngs is not None else ranges)],
+                split_active=split_active,
+                done_ranges=done_ranges,
+                truncated_by_cap=truncated_by_cap,
+                total_steps_done=total_steps_done,
+                last_limit=eff_limit,
+                auto_logged_lim=auto_logged_lim,
+            )
             if on_save is not None:
                 ck.clear()
                 ck.update(payload)
@@ -466,59 +571,170 @@ class Avito(Scraper):
             else:
                 self.save_checkpoint(**payload)
 
-        if page > 1:
-            self.log(f"продолжение со страницы {page}" + (f" из {min(pages, limit)}" if pages > 1 else ""))
-            self.progress(page=page - 1, pages=min(pages, limit), total=declared)
-        while page <= pages and page <= limit:
-            count, entries, got = self._load_page(page, base_url=base_url)
-            stale = entries and all(sid in seen for sid, _, _ in entries)
-            if count is None and not entries or (not entries and page < pages) or (stale and page < pages):
-                what = "без списка объявлений" if not entries else "с объявлениями прошлых страниц"
-                self.log(f"страница {page}/{pages} пришла {what} — повторяю")
-                self.snapshot_last(f"страница {page} {what}")
-                self.wait()
-                count, entries, got = self._load_page(page, base_url=base_url)
-                stale = entries and all(sid in seen for sid, _, _ in entries)
+        def _call_load(pg, pmin, pmax):
+            if split_active:
+                return self._load_page(pg, base_url=base_url, pmin=pmin, pmax=pmax)
+            return self._load_page(pg, base_url=base_url)
+
+        if page > 1 and not split_active:
+            show_lim = min(pages, eff_limit) if pages > 1 else eff_limit
+            self.log(f"продолжение со страницы {page}" + (f" из {show_lim}" if pages > 1 else ""))
+            self.progress(page=page - 1, pages=show_lim, total=declared)
+        elif split_active and ranges:
+            c_lo, c_hi, _ = ranges[0]
+            self.log(f"продолжение Авито ({default_pt}, {c_lo if c_lo is not None else 0:,}–{c_hi if c_hi is not None else '∞'} ₽, стр. {page})".replace(",", " "))
+
+        final_page = page
+        final_pages = pages
+        while ranges:
+            cur_pmin, cur_pmax, cur_depth = ranges[0]
+            cur_lim = self.AVITO_HARD_PAGE_CAP if (split_active and auto_pages) else eff_limit
+            did_split = False
+            rng_lbl = (
+                f"[{cur_pmin if cur_pmin is not None else 0:,}–{cur_pmax if cur_pmax is not None else '∞'} ₽] ".replace(",", " ")
+                if split_active else ""
+            )
+            while page <= pages and page <= cur_lim:
+                count, entries, got = _call_load(page, cur_pmin, cur_pmax)
+                stale_set = range_seen if split_active else seen
+                stale = entries and all(sid in stale_set for sid, _, _ in entries)
                 if count is None and not entries or (not entries and page < pages) or (stale and page < pages):
-                    self.snapshot_last(f"страница {page} {what} повторно")
-                    raise IOError(f"страница {page} выдачи пришла {what} дважды — прогон неполный, снятие объявлений не выполняется")
-            if count:
-                pages, declared = math.ceil(count / PER_PAGE), count
-            if page < pages and len(entries) < PER_PAGE and not self._sparse_saved:
-                self._sparse_saved = True
-                dom_html, raw_html = self._last_html
-                self.runlog.snapshot(dom_html, f"страница {page} — {len(entries)} из {PER_PAGE}, после загрузки")
-                if raw_html:
-                    self.runlog.snapshot(raw_html, f"страница {page} — {len(entries)} из {PER_PAGE}, ответ сервера")
-            page_seen = set(seen)
-            batch = []
-            for sid, offer, card in entries:
-                item = (self._from_list(card, prefix, default_pt=default_pt) if card is not None else None) or (self._from_ld(offer, prefix, default_pt=default_pt) if offer else None)
-                if item and offer and not item.get("price"):
-                    item["price"] = to_int(offer.get("price"))
-                if item and item["source_id"] not in page_seen and (external_seen is None or item["source_id"] not in external_seen):
-                    batch.append(item)
-                page_seen.add(sid)
-            self.progress(page=page, pages=min(pages, limit), total=count or declared)
-            src = (f"в ответе сервера {got['raw']}, на странице {got['dom']}" if got["raw"] is not None
-                   else f"карточек на странице {got['dom']}")
-            self.log(f"страница {page}/{pages}: {len(entries)} объявлений ({src}), новых в прогоне {len(batch)}")
-            yield from batch
-            if external_seen is not None:
-                external_seen.update(page_seen)
-            seen = page_seen
-            if not entries:
-                page = pages + 1
-                _save_cat(page, pages, declared, seen)
-                break
-            page += 1
-            _save_cat(page, pages, declared, seen)
-            if page <= pages and page <= limit:
+                    what = "без списка объявлений" if not entries else "с объявлениями прошлых страниц"
+                    self.log(f"{rng_lbl}страница {page}/{pages} пришла {what} — повторяю")
+                    self.snapshot_last(f"страница {page} {what}")
+                    self.wait()
+                    count, entries, got = _call_load(page, cur_pmin, cur_pmax)
+                    stale = entries and all(sid in stale_set for sid, _, _ in entries)
+                    if count is None and not entries or (not entries and page < pages) or (stale and page < pages):
+                        self.snapshot_last(f"страница {page} {what} повторно")
+                        raise IOError(f"страница {page} выдачи пришла {what} дважды — прогон неполный, снятие объявлений не выполняется")
+                if count:
+                    pages = max(1, math.ceil(count / PER_PAGE))
+                    if not split_active:
+                        declared = count
+                        root_declared = count
+                    elif root_declared is None:
+                        root_declared = count
+
+                # Автоподгонка лимита страниц и бисекция по цене при auto_max_pages=True
+                if auto_pages and count:
+                    if pages > self.AVITO_HARD_PAGE_CAP:
+                        if page == 1:
+                            lo_i = int(cur_pmin) if cur_pmin is not None else 0
+                            hi_i = int(cur_pmax) if cur_pmax is not None else None
+                            can_split = (
+                                hi_i is not None
+                                and lo_i < hi_i
+                                and cur_depth < self.MAX_PRICE_SPLIT_DEPTH
+                                and (hi_i - lo_i) >= self.MIN_PRICE_SPAN
+                            )
+                            if can_split:
+                                mid = (lo_i + hi_i) // 2
+                                if not split_active:
+                                    root_declared = count
+                                split_active = True
+                                did_split = True
+                                ranges = [[lo_i, mid, cur_depth + 1], [mid + 1, hi_i, cur_depth + 1]] + ranges[1:]
+                                page = 1
+                                pages = 1
+                                range_seen = set()
+                                self.log(
+                                    f"Авито: выдача {default_pt} превышает потолок {self.AVITO_HARD_PAGE_CAP} стр. "
+                                    f"({math.ceil(count / PER_PAGE)} стр., ~{count} шт.) — делю по цене на "
+                                    f"{lo_i:,}–{mid:,} и {mid + 1:,}–{hi_i:,} ₽".replace(",", " ")
+                                )
+                                _save_cat(1, 1, root_declared, seen, rngs=ranges, r_seen=range_seen)
+                                self.wait()
+                                break
+                            if hi_i is None and not split_active:
+                                self.log(
+                                    f"⚠ Авито: выдача {default_pt} превышает потолок {self.AVITO_HARD_PAGE_CAP} стр. "
+                                    f"({pages} стр.) — укажите верхнюю границу цены для полного обхода через бисекцию"
+                                )
+                        cur_lim = self.AVITO_HARD_PAGE_CAP
+                        eff_limit = self.AVITO_HARD_PAGE_CAP
+                        auto_logged_lim = max(auto_logged_lim, self.AVITO_HARD_PAGE_CAP)
+                    elif pages > cur_lim and pages <= self.AVITO_HARD_PAGE_CAP:
+                        new_lim = min(pages, self.AVITO_HARD_PAGE_CAP)
+                        if new_lim > auto_logged_lim:
+                            self.log(f"Авито: автоподгонка лимита страниц для {default_pt}: {auto_logged_lim} → {new_lim} (покрытие 100%)")
+                            auto_logged_lim = new_lim
+                        cur_lim = new_lim
+                        eff_limit = new_lim
+
+                if page < pages and len(entries) < PER_PAGE and not self._sparse_saved:
+                    self._sparse_saved = True
+                    dom_html, raw_html = self._last_html
+                    self.runlog.snapshot(dom_html, f"страница {page} — {len(entries)} из {PER_PAGE}, после загрузки")
+                    if raw_html:
+                        self.runlog.snapshot(raw_html, f"страница {page} — {len(entries)} из {PER_PAGE}, ответ сервера")
+                page_seen = set(seen)
+                batch = []
+                for sid, offer, card in entries:
+                    item = (self._from_list(card, prefix, default_pt=default_pt) if card is not None else None) or (self._from_ld(offer, prefix, default_pt=default_pt) if offer else None)
+                    if item and offer and not item.get("price"):
+                        item["price"] = to_int(offer.get("price"))
+                    if item and item["source_id"] not in page_seen and (external_seen is None or item["source_id"] not in external_seen):
+                        batch.append(item)
+                    page_seen.add(sid)
+                    range_seen.add(sid)
+                total_steps_done += 1
+                if split_active:
+                    est_total = total_steps_done + max(0, min(pages, cur_lim) - page) + max(0, len(ranges) - 1) * 10
+                    self.progress(page=total_steps_done, pages=max(total_steps_done, est_total), total=root_declared,
+                                  note=f"окон: {len(ranges)}" if len(ranges) > 1 else "")
+                else:
+                    self.progress(page=page, pages=min(pages, cur_lim), total=count or declared)
+                src = (f"в ответе сервера {got['raw']}, на странице {got['dom']}" if got["raw"] is not None
+                       else f"карточек на странице {got['dom']}")
+                self.log(f"{rng_lbl}страница {page}/{pages}: {len(entries)} объявлений ({src}), новых в прогоне {len(batch)}")
+                yield from batch
+                if external_seen is not None:
+                    external_seen.update(page_seen)
+                seen = page_seen
+                if not entries:
+                    page = pages + 1
+                    _save_cat(page, pages, root_declared if split_active else declared, seen)
+                    break
+                page += 1
+                _save_cat(page, pages, root_declared if split_active else declared, seen)
+                if page <= pages and page <= cur_lim:
+                    self.wait()
+
+            if did_split:
+                continue
+            final_page, final_pages = page, pages
+            if page <= pages:
+                truncated_by_cap = True
+            done_ranges += 1
+            ranges.pop(0)
+            if ranges:
+                page = 1
+                pages = 1
+                range_seen = set()
+                _save_cat(1, 1, root_declared if split_active else declared, seen, rngs=ranges, r_seen=range_seen)
                 self.wait()
+
+        final_decl = root_declared if split_active else declared
+        if split_active:
+            final_limit = self.AVITO_HARD_PAGE_CAP
+            if truncated_by_cap:
+                final_pages = max(1, total_steps_done + 1)
+                final_page = total_steps_done + 1
+            else:
+                final_pages = max(1, total_steps_done)
+                final_page = final_pages + 1
+        else:
+            final_limit = eff_limit
+
         if result_out is not None:
-            result_out.update(page=page, pages=pages, limit=limit, found=len(seen), declared=declared)
+            result_out.update(
+                page=final_page, pages=final_pages, limit=final_limit,
+                found=len(seen), declared=final_decl,
+                truncated_by_cap=truncated_by_cap, split_active=split_active,
+            )
         if not defer_finish and use_checkpoint:
-            self.finish(page, pages, limit, len(seen), declared)
+            self.finish(final_page, final_pages, final_limit, len(seen), final_decl)
             ck["pass_finished"] = True
 
     def _is_closed_stub(self, doc, html, url):

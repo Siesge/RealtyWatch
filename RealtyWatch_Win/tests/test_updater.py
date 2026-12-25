@@ -45,26 +45,26 @@ class UpdaterCoreAndCleanupTests(Case):
     def test_version_parsing_and_portable_asset_selection(self):
         self.assertEqual(updater.parse_version("v1.5"), (1, 5))
         self.assertEqual(updater.parse_version("RealtyWatch 1.5.0, сборка 2026-11-17, коммит abc"), (1, 5))
-        self.assertEqual(updater.CURRENT_APP_VERSION, "1.9.10")
+        self.assertEqual(updater.CURRENT_APP_VERSION, "1.9.11")
         self.assertEqual(updater.parse_version("1.8"), (1, 8))
         self.assertEqual(updater.parse_version("1.8.1"), (1, 8, 1))
         self.assertEqual(updater.parse_version("1.8.2"), (1, 8, 2))
         self.assertEqual(updater.parse_version("1.8.3"), (1, 8, 3))
         self.assertEqual(updater.parse_version("1.8.4"), (1, 8, 4))
-        self.assertEqual(updater.parse_version("1.9.10"), (1, 9, 10))
+        self.assertEqual(updater.parse_version("1.9.11"), (1, 9, 11))
         self.assertGreater(updater.parse_version("1.8.1"), updater.parse_version("1.8"))
         self.assertGreater(updater.parse_version("1.8.2"), updater.parse_version("1.8.1"))
         self.assertGreater(updater.parse_version("1.8.3"), updater.parse_version("1.8.2"))
         self.assertGreater(updater.parse_version("1.8.4"), updater.parse_version("1.8.3"))
-        self.assertGreater(updater.parse_version("1.9.10"), updater.parse_version("1.9.9"))
+        self.assertGreater(updater.parse_version("1.9.11"), updater.parse_version("1.9.10"))
         self.assertTrue(updater.is_newer_version("v1.8.1", "1.8"))
         self.assertTrue(updater.is_newer_version("v1.8.2", "1.8.1"))
         self.assertTrue(updater.is_newer_version("v1.8.3", "1.8.2"))
         self.assertTrue(updater.is_newer_version("v1.8.4", "1.8.3"))
-        self.assertTrue(updater.is_newer_version("v1.9.10", "1.9.9"))
+        self.assertTrue(updater.is_newer_version("v1.9.11", "1.9.10"))
         self.assertTrue(updater.is_newer_version("1.8.1", "RealtyWatch 1.8, сборка 2026-11-24, коммит ad78e24"))
         self.assertTrue(updater.is_newer_version("v1.6", "1.5"))
-        self.assertTrue(updater.is_newer_version("1.10", "1.9.10"))
+        self.assertTrue(updater.is_newer_version("1.10", "1.9.11"))
         self.assertFalse(updater.is_newer_version("1.5.0", "1.5"))
         self.assertFalse(updater.is_newer_version("1.4", "1.5"))
 
@@ -578,8 +578,12 @@ sys.exit(0)
         upd_log = root / "logs" / "update.log"
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
-            if updater.read_local_version(root) == "1.8" and upd_log.is_file() and "Завершение run_update.ps1" in upd_log.read_text(encoding="utf-8", errors="replace"):
-                break
+            if updater.read_local_version(root) == "1.8" and upd_log.is_file():
+                try:
+                    if "Завершение run_update.ps1" in upd_log.read_text(encoding="utf-8", errors="replace"):
+                        break
+                except OSError:
+                    pass
             time.sleep(0.2)
 
         self.assertEqual(updater.read_local_version(root), "1.8", "новая версия должна примениться после выхода родителя")
@@ -597,18 +601,18 @@ sys.exit(0)
 
         # 3) Защита при мгновенном падении установщика: программа НЕ закрывается и сообщает код возврата
         zip_v19 = _build_release_zip({
-            "version.txt": "RealtyWatch 1.9.10, сборка 2026-12-24\r\n",
-            "app/main.py": "# v1.9.10\n" * 30,
-            "web/index.html": "<html>1.9.10</html>\n" * 20,
+            "version.txt": "RealtyWatch 1.9.11, сборка 2026-12-25\r\n",
+            "app/main.py": "# v1.9.11\n" * 30,
+            "web/index.html": "<html>1.9.11</html>\n" * 20,
         })
-        zpath = data_dir / "update_staging" / "RealtyWatch-1.9.10-windows-portable.zip"
+        zpath = data_dir / "update_staging" / "RealtyWatch-1.9.11-windows-portable.zip"
         zpath.parent.mkdir(parents=True, exist_ok=True)
         zpath.write_bytes(zip_v19)
         svc = updater.UpdaterService()
         shutdown_called = []
         svc.set_hooks(shutdown_cb=lambda: shutdown_called.append(True))
         svc._write_state({
-            "available_version": "1.9.10",
+            "available_version": "1.9.11",
             "ready": True,
             "zip_path": str(zpath),
             "sha256": hashlib.sha256(zip_v19).hexdigest(),
